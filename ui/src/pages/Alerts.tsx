@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Bell, ExternalLink, ListChecks, Plus, RefreshCw, Search, Shield, ShieldCheck, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Bell, Download, ExternalLink, ListChecks, Plus, RefreshCw, Search, Shield, ShieldCheck, Trash2 } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -34,6 +34,8 @@ import { useTenant } from '../providers/TenantProvider';
 import { useAuth } from '../providers/AuthProvider';
 import { classifyValue } from '../lib/entity';
 import { formatBytes } from '../lib/format';
+import { buildAlertForensicReport } from '../lib/alertForensicReport';
+import { saveBlob } from '../lib/download';
 import { CORRELATION_RULE_TEMPLATES, correlationRuleTemplate } from '../lib/correlationTemplates';
 import type { Alert, AlertDispositionValue, CorrelationCondition, CorrelationRule, SOCCase, UpdateAlertDispositionPayload } from '../lib/api';
 import type { ColumnDef, SortingState } from '@tanstack/react-table';
@@ -1908,6 +1910,41 @@ function criticalPlaybook(category: string, alert: Alert): {
   }
 }
 
+function AlertForensicExport({ alert }: { alert: Alert }) {
+  const client = useApiClient();
+  const { tenants } = useTenant();
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState('');
+
+  const exportReport = async () => {
+    setExporting(true);
+    setError('');
+    try {
+      const current = await client.getAlert(alert.id);
+      if (current.id !== alert.id || current.tenant_id !== alert.tenant_id) {
+        throw new Error('The server returned a different alert. Reopen the alert and try again.');
+      }
+      const tenantName = tenants.find((tenant) => tenant.id === current.tenant_id)?.name ?? '';
+      const filenameId = current.id.replace(/[^a-zA-Z0-9-]/g, '_');
+      saveBlob(buildAlertForensicReport(current, tenantName, new Date()), `control-one-alert-${filenameId}-forensic-report.html`);
+    } catch (err) {
+      setError(`Could not export the forensic report. ${errorMessage(err, 'Try again.')}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <Button type="button" variant="outline" size="sm" loading={exporting} disabled={exporting} onClick={() => void exportReport()}>
+        <Download aria-hidden="true" /> Export forensic report
+      </Button>
+      <p className="text-xs text-text-muted">Downloads a printable HTML report with the alert’s recorded evidence.</p>
+      {error ? <p role="alert" className="text-sm text-state-critical">{error}</p> : null}
+    </div>
+  );
+}
+
 function ResolveAlertModal({
   alert,
   open,
@@ -2023,6 +2060,8 @@ function ResolveAlertModal({
               : 'Record what happened, what was done, and the evidence for the disposition.'}
           </DialogDescription>
         </DialogHeader>
+
+        {alert ? <AlertForensicExport key={alert.id} alert={alert} /> : null}
 
         {canReview && alert ? (
           <div className="inline-flex w-fit rounded-md border border-border-subtle bg-surface p-1" aria-label="Alert workflow mode">

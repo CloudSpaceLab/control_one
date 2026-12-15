@@ -1,9 +1,12 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Alert, CorrelationRule } from '../lib/api';
+import { saveBlob } from '../lib/download';
 import { Alerts, alertAccessReviewRoute, alertCategory, alertContextPills, alertDispositionPill, alertInvestigationRoute, alertResolutionFacts, alertScope, eventEvidenceFacts, sortContributingEvents, withAlertReturnContext } from './Alerts';
+
+vi.mock('../lib/download', () => ({ saveBlob: vi.fn() }));
 
 it('sorts contributing evidence newest first and keeps undated events last', () => {
   const events = sortContributingEvents([
@@ -637,6 +640,54 @@ describe('contextual alert review routes', () => {
     expect(screen.getByText('Contributing events (1)')).toBeInTheDocument();
     expect(mocks.updateAlertDisposition).not.toHaveBeenCalled();
     expect(mocks.ackAlert).not.toHaveBeenCalled();
+  });
+
+  it('downloads a fresh forensic report with inert evidence and a chronological timeline', async () => {
+    const current: Alert = {
+      ...alertRow,
+      source: 'ip_behavior',
+      summary: 'The detector observed a known malicious source.',
+      context: {
+        confidence: 100, src_ip: '10.254.14.101', reasons: ['Threat intelligence match'],
+        analyst_notes: [{ note: 'Verify against gateway logs' }],
+        evidence_refs: [{ timestamp: '2026-06-07T23:59:00Z', type: 'web.request', request_id: 'test-request' }],
+        contributing_events: [{ timestamp: '2026-06-08T00:00:20Z', message: '<script>attack()</script>' }],
+      },
+      disposition: { value: 'true_positive', reason: 'Analyst reviewed source records' },
+    };
+    mocks.getAlert.mockResolvedValueOnce(current);
+    const user = userEvent.setup();
+    renderAlerts();
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
+    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), 'control-one-alert-alert-1-forensic-report.html'));
+    expect(mocks.getAlert).toHaveBeenCalledWith('alert-1');
+    const blob = vi.mocked(saveBlob).mock.lastCall![0];
+    const html = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+    const report = new DOMParser().parseFromString(html, 'text/html');
+    expect(report.querySelector('script')).toBeNull();
+    expect(report.body.textContent).toContain('<script>attack()</script>');
+    for (const text of ['100%', '10.254.14.101', 'Threat intelligence match', 'test-request', 'Bank Tenant', 'Analyst reviewed source records', 'Verify against gateway logs']) {
+      expect(report.body.textContent).toContain(text);
+    }
+    expect(report.querySelector('ol')?.textContent).toMatch(/Evidence reference 1.*Alert opened.*Contributing event 1/);
+    expect(JSON.parse(report.querySelector('pre')!.textContent!)).toEqual(current);
+  });
+
+  it('does not download a report when the alert is no longer accessible', async () => {
+    vi.mocked(saveBlob).mockClear();
+    mocks.getAlert.mockRejectedValueOnce(new Error('Forbidden'));
+    const user = userEvent.setup();
+    renderAlerts();
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
+    expect(await screen.findByText('Could not export the forensic report. Forbidden')).toHaveAttribute('role', 'alert');
+    expect(saveBlob).not.toHaveBeenCalled();
   });
 
   it('resolves distinct contributing systems even for tenant-wide alerts', async () => {
