@@ -233,6 +233,7 @@ func TestAutomationScheduledAtomicDispatchDedicatedPostgres(t *testing.T) {
 	s := phase2SnapshotTestStore(t)
 	ctx := context.Background()
 	f := makeAutomationFixture(t, s)
+	retainAutomationFailureDiagnostics(t, s, f)
 	r, p := bindAutomationFixture(t, s, f)
 	require.True(t, r.ExpiresAt.Before(f.policy.Policy.Automation.ValidUntil.Add(time.Second)))
 	_, e := s.CheckPatchAutomationRun(ctx, f.tenant, r.ID)
@@ -305,6 +306,7 @@ func TestAutomationScheduledRejectionsDedicatedPostgres(t *testing.T) {
 	for _, scenario := range []string{"not_due", "cancelled", "expired", "policy_changed", "unknown_health", "stale_health", "changed_feed", "closed_window", "revoked_role", "directory_actor", "disabled_actor", "stripped_run", "automatic_canary"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := makeAutomationFixture(t, s)
+			retainAutomationFailureDiagnostics(t, s, f)
 			if scenario == "automatic_canary" {
 				f.policy.Policy.Automation.Mode = "automatic"
 				f.policy.Policy.Automation.RequireApproval = false
@@ -352,6 +354,10 @@ func TestAutomationScheduledRejectionsDedicatedPostgres(t *testing.T) {
 			}
 			_, e := s.DispatchPatchJob(ctx, p)
 			require.Error(t, e)
+			if reason, ok := map[string]string{"not_due": "not due", "cancelled": "no longer pending", "expired": "authorization expired", "policy_changed": "policy revision changed"}[scenario]; ok {
+				require.ErrorContains(t, e, reason)
+			}
+
 			if scenario == "directory_actor" {
 				require.ErrorContains(t, e, "directory-backed scheduling authority")
 			}
@@ -370,6 +376,7 @@ func TestAutomationScheduleVersusImmediateApprovalDedicatedPostgres(t *testing.T
 	ctx := context.Background()
 	for attempt := 0; attempt < 4; attempt++ {
 		f := makeAutomationFixture(t, s)
+		retainAutomationFailureDiagnostics(t, s, f)
 		start := make(chan struct{})
 		queued := make(chan error, 1)
 		dispatched := make(chan error, 1)

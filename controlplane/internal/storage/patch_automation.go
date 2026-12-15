@@ -304,8 +304,8 @@ func checkAutomationRunTx(ctx context.Context, tx *sql.Tx, tenant, id uuid.UUID)
 	if r.Status == "dispatched" {
 		return r, b, nil
 	}
-	if (r.Status != "waiting" && r.Status != "blocked") || r.PolicyRevision != revision || now.Before(r.NotBefore) || !r.ExpiresAt.After(now) {
-		return r, b, fmt.Errorf("schedule is cancelled, not due, expired or policy revision changed")
+	if e = validateAutomationRunState(r, revision, now); e != nil {
+		return r, b, e
 	}
 	b, e = loadAutomationApproval(ctx, tx, tenant, r.ApprovalID)
 	if e != nil {
@@ -338,6 +338,25 @@ func checkAutomationRunTx(ctx context.Context, tx *sql.Tx, tenant, id uuid.UUID)
 		return r, b, fmt.Errorf("maximum active wave size reached")
 	}
 	return r, b, nil
+}
+
+// Keep denial reasons distinct so an operator can distinguish an intentional
+// withdrawal from a timing boundary or a changed policy. Never include policy
+// contents, user credentials or another tenant's state in these messages.
+func validateAutomationRunState(r PatchAutomationRun, revision int64, now time.Time) error {
+	if r.Status != "waiting" && r.Status != "blocked" {
+		return fmt.Errorf("schedule is no longer pending (cancelled, expired or otherwise terminal); create a fresh reviewed request")
+	}
+	if r.PolicyRevision != revision {
+		return fmt.Errorf("schedule policy revision changed; create a fresh reviewed request")
+	}
+	if !r.ExpiresAt.After(now) {
+		return fmt.Errorf("schedule authorization expired; create a fresh reviewed request")
+	}
+	if now.Before(r.NotBefore) {
+		return fmt.Errorf("schedule is not due; wait until its authorized start time")
+	}
+	return nil
 }
 
 func checkAutomationHealthTx(ctx context.Context, tx *sql.Tx, tenant, node uuid.UUID) error {
