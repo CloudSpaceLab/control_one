@@ -340,3 +340,38 @@ This is tested preparatory plumbing, not an enabled offline workflow. No offline
 
 
 6 November 2026 scope correction: the owner withdrew the new multi-organization SSO expansion. Its connection/isolation/onboarding checklist additions, configurable Entra token-profile adapter, examples and design were removed. These are not Phase4 completion gates. Original single-provider API-token verification, recovery, routing, Account and callback fixes remain. Original acceptance requirements and deferred host/provider checks retain their existing status.
+
+## Direct patch verification on an Ubuntu VM
+
+15 December 2026, disposable tenant `Disposable Patch Lab 2026-12-15`. All times below use Africa/Lagos.
+
+1. In Windows PowerShell, use the project directory and inspect the registered VM. Open VirtualBox Manager, select the VM, and choose **Show** to watch its console. For this run I used the prepared Ubuntu 24.04 VM with 768 MiB and one vCPU, a loopback-only SSH port forward, and no default route inside the VM. To prepare another guest, supply your own SSH public key through its cloud-init NoCloud seed. Keep the private key on the machine where you run SSH.
+
+   ```powershell
+   Set-Location C:\Projects\control_one
+   & 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe' showvminfo controlone-phase0-ubuntu-vm
+   ```
+
+2. Connect the guest to the lab services. This run used SSH port `42322` on Windows and reverse forwards from guest loopback ports `9443` and `18080` to the local Control One TLS ingress and signed Ubuntu package mirror respectively. The mirror cached the signed Ubuntu repository metadata and both packages. Inside the guest, the agent and pinned CA lived in `/opt/controlone-health-lab`. Use the SSH key you provisioned in step 1.
+
+   ```powershell
+   ssh -N -o ExitOnForwardFailure=yes -p 42322 -R 127.0.0.1:9443:127.0.0.1:9443 -R 127.0.0.1:18080:127.0.0.1:46223 laboperator@127.0.0.1
+   ```
+
+   With cloud-init managing `/etc/hosts`, place the lab alias `127.0.0.1 phase0-tls-proxy` in `/etc/cloud/templates/hosts.debian.tmpl` and the current `/etc/hosts`. The alias keeps the certificate hostname valid when the connection uses guest loopback. Check the pinned TLS health endpoint before starting or restarting `controlone-verification-lab.service`. [Cloud-init NoCloud reference](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html).
+
+3. In the same Control One tab, open **Patch Posture → Deploy patches** for `controlone-service-health-lab`. Link the open calendar window **Ubuntu VM Direct service-health verification** (`31d1a288`). Review the exact resolved plan before submitting as Operator. Plan SHA-256 `6f26cb2bc6f56e2f5f233bb4429a1549d115cea07eac3be984c1c136a47d7cb1` included `libssl3t64` and its automatically selected `openssl` dependency, both from `3.0.13-0ubuntu3.16` to `3.0.13-0ubuntu3.18`. The separate Admin approved `61991258` at 13:35:19. **Deployments → Per-node** showed deployment `9eb689eb` and job `39d33abe` applied two packages at 13:35:55.
+
+4. Run these commands in the Ubuntu guest before and after installation. The boot ID tells you whether a reboot happened. The systemd checks show the host and failed units, the audit checks package database consistency, and the query reads installed versions.
+
+   ```sh
+   cat /proc/sys/kernel/random/boot_id
+   systemctl is-system-running
+   systemctl --failed --no-pager
+   sudo dpkg --audit
+   dpkg-query -W libssl3t64 openssl
+   ```
+
+   On this run, systemd was running and dpkg reported both new versions, but processes still had the replaced OpenSSL libraries mapped. Control One held verification at Unknown. I used `sudo systemctl reboot` on the disposable guest, reopened the SSH tunnel, restored the lab hostname mapping and restarted `controlone-verification-lab.service` to collect fresh evidence. The boot ID changed from `7375d601-904b-4469-a91c-c6cea274b9d8` to `93e7c923-2430-4957-8baa-dff192974cdc`.
+
+5. Stay in the same browser tab and go to the VM's **Packages → Execution verification records**. The complete dpkg snapshot at 13:41:39 covered 664 packages. Control One showed **verified fixed · promotion eligible** at 13:41:43 with healthy package audit and services, complete service inventory and complete running-consumer checks. This demonstrates one manually supervised reboot on a disposable VM. Unattended reboot recovery and the full-host acceptance matrix are still open.
