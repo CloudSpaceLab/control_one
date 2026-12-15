@@ -337,21 +337,7 @@ func (s *Server) handleCreatePatchDeployment(w http.ResponseWriter, r *http.Requ
 			continue
 		}
 
-		nodeMode := requestedMode
-		var proxyID, windowID *uuid.UUID
-		if requestedMode == "auto" {
-			cfg, cfgErr := s.store.GetNodePatchConfig(r.Context(), nid)
-			if cfgErr != nil {
-				s.logger.Warn("get node patch config", zap.Error(cfgErr), zap.String("node_id", nid.String()))
-				nodeMode = "unavailable"
-			} else if cfg != nil {
-				nodeMode = cfg.Mode
-				proxyID = cfg.ProxyID
-				windowID = cfg.WindowID
-			} else {
-				nodeMode = patchModeDirect
-			}
-		}
+		nodeMode, proxyID, windowID := s.resolvePatchModeForNode(r.Context(), nid, requestedMode)
 
 		// Gate routing: every per-node patch passes through the same 4 gates
 		// the compliance remediation engine uses (opt-out / change window /

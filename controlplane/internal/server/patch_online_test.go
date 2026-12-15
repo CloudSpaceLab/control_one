@@ -181,6 +181,63 @@ func TestOnlineExplicitModesRetainNodeCalendar(t *testing.T) {
 	}
 }
 
+type onlineCalendarTestStore struct {
+	*onlineTestStore
+	window *storage.MaintenanceWindow
+}
+
+func (s *onlineCalendarTestStore) GetMaintenanceWindow(_ context.Context, id uuid.UUID) (*storage.MaintenanceWindow, error) {
+	if id != s.window.ID {
+		return nil, nil
+	}
+	return s.window, nil
+}
+
+func TestOnlineExplicitDeploymentBindsCalendarBeforeApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		window     string
+		expiresIn  time.Duration
+		shouldPark bool
+	}{
+		{name: "direct open", mode: "direct", window: "open", expiresIn: time.Hour, shouldPark: true},
+		{name: "direct expired", mode: "direct", window: "open", expiresIn: -time.Minute},
+		{name: "direct closed", mode: "direct", window: "closed", expiresIn: time.Hour},
+		{name: "proxy open", mode: "proxy", window: "open", expiresIn: time.Hour, shouldPark: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, store, plan := reviewedOnlineFixture(t, tc.mode)
+			node := &store.nodes[0]
+			now := time.Now().UTC()
+			window := &storage.MaintenanceWindow{ID: uuid.New(), TenantID: node.TenantID, NodeIDs: []uuid.UUID{node.ID}, Status: tc.window, OpensAt: now.Add(-time.Hour), ClosesAt: now.Add(tc.expiresIn)}
+			if store.cfg == nil {
+				store.cfg = &storage.NodePatchConfig{NodeID: node.ID, Mode: "direct"}
+			}
+			store.cfg.WindowID = &window.ID
+			node.Labels["patch.runtime"] = patchRuntimeEvidence{Runtime: patchsupport.Runtime{OS: "linux", Manager: "apt", OnlinePlanVersion: 1, CalendarWindowStartCheck: true}, ObservedAt: now}
+			srv.store = &onlineCalendarTestStore{onlineTestStore: store, window: window}
+
+			body, err := json.Marshal(patchDeployRequest{TenantID: node.TenantID.String(), NodeIDs: []string{plan.NodeID}, Mode: tc.mode, PackageAllowlist: plan.Requested, OnlinePlan: &plan})
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			srv.handlePatchDeployments(rec, withPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/patch/deployments", bytes.NewReader(body)), onlineOperator(store)))
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+			require.Empty(t, store.jobs, "no installation may be queued during submission")
+			if !tc.shouldPark {
+				require.Empty(t, store.patchApprovals)
+				require.Contains(t, rec.Body.String(), "maintenance window not open for this node")
+				return
+			}
+			require.Len(t, store.patchApprovals, 1, rec.Body.String())
+			for _, approval := range store.patchApprovals {
+				require.Equal(t, &window.ID, approval.WindowID)
+				require.Equal(t, store.cfg.ProxyID, approval.ProxyID)
+			}
+		})
+	}
+}
+
 func onlineOperator(store *onlineTestStore) *auth.Principal {
 	p := patchOperatorPrincipal()
 	if store.users == nil {
