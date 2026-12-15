@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, ShieldCheck, Clock3, AlertTriangle } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { useApiClient } from '../../hooks/useApiClient';
@@ -18,13 +18,24 @@ export function GlobalRoleSources({userID, onReviewed}: {userID: string; onRevie
   const [deadline, setDeadline] = useState('');
   const [manualDeadline, setManualDeadline] = useState(false);
   const [change, setChange] = useState<{assignment: string; role: string; revision: string; action: 'set_expiry' | 'revoke'; reason: string; expires_at?: string} | null>(null);
+  const loadGeneration = useRef({value: 0});
   const load = useCallback(async () => {
-    setBusy(true); setError(''); setChange(null); setMigrationDraft(null); setSuccess('');
-    try { setEvidence(await api.getGlobalRoleSources(userID)); }
-    catch { setEvidence(null); setError('Role source evidence is unavailable. Refresh before reviewing.'); }
-    finally { setBusy(false); }
+    const generation = ++loadGeneration.current.value;
+    setBusy(true); setEvidence(null); setError(''); setChange(null); setMigrationDraft(null); setSuccess('');
+    try {
+      const result = await api.getGlobalRoleSources(userID);
+      if (generation === loadGeneration.current.value) setEvidence(result);
+    }
+    catch {
+      if (generation === loadGeneration.current.value) setError('Role source evidence is unavailable. Refresh before reviewing.');
+    }
+    finally { if (generation === loadGeneration.current.value) setBusy(false); }
   }, [api, userID]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const generation = loadGeneration.current;
+    void load();
+    return () => { generation.value++; };
+  }, [load]);
   useEffect(() => {
     if (!evidence) return;
     const next = evidence.grants.map(g => g.expires_at ? Date.parse(g.expires_at) : NaN).filter(t => Number.isFinite(t) && t > Date.now()).sort((a,b) => a-b)[0];
@@ -73,6 +84,7 @@ export function GlobalRoleSources({userID, onReviewed}: {userID: string; onRevie
         <RefreshCw className={busy ? 'animate-spin' : ''} aria-hidden="true" /><span>Refresh</span>
       </Button>
     </div>
+    {busy && !evidence && <p role="status" className="text-sm text-text-secondary">Refreshing role and authority evidence. Previous evidence is unavailable until this check completes.</p>}
     {error && <p role="alert" className="rounded-lg border border-state-critical/30 bg-state-critical/10 p-3 text-sm text-state-critical">{error}</p>}
     {success && <p role="status" className="rounded-lg border border-state-healthy/30 bg-state-healthy/10 p-3 text-sm text-foreground">{success}</p>}
     {evidence && <>

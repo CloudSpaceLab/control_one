@@ -1,5 +1,7 @@
 > **API access-token profile,6 November2026:** browser ID-token fallback removed; explicit API audience/type/client/scope/lifetime checks passed automated tests and main-app SSO verification. Live API access token200, ID token401 and Viewer administration403. Provider-specific/Entra qualification remains open. [Evidence and limits](control-one-organizational-sso-guide-2026-11-05.md#verified-api-access-token-profile---6-november-2026).
 
+15 December identity refresh: bounded P4-08b evidence-refresh fix tested and demonstrated in the main app; Viewer/Operator evidence stays separate and unattended SSO execution remains blocked. Parent identity/Phase 4 acceptance stays open. [Evidence and limits](patch-posture-identity-refresh-2026-12-15.md).
+
 <!-- identity-audit-status-20261106 -->
 6 November execution-authority follow-up: the optional single-provider current-authority contract, transactional issuer/subject binding and schedule/dispatch/start guards are implemented with bounded isolated tests. The main-app demonstration proved fresh SSO retains a binding while preserving Viewer restrictions and the unconfigured unattended-execution block. **The identity parent and Phase 4 remain open:** the configured/permitted live provider workflow and actual provider qualification are still outstanding. No multi-organization or VM work was reintroduced. [Current evidence and limits](patch-posture-organization-policy-2026-11-03.md#current-provider-execution-authority---6-november-2026).
 

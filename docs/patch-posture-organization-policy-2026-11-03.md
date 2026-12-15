@@ -729,6 +729,10 @@ Final acceptance validation: UI permission/source/Audit coverage passed 14 cases
 Navigation clarification, 6 November: administrator user management is reached through the top-right **Profile menu → Users & roles**. **Account** opens personal identity information. Separating Account previously removed the only Users shortcut; the replacement administrator entry is restored and live-verified, with 11 existing navigation/account tests passing (P4-08b.3d.6a.3v.n). The primary sidebar stays focused on its existing destinations.
 
 
+## Role and authority refresh follow-up — 15 December 2026
+
+The current identity-evidence refresh child .3e.4r.1 is qualified: old snapshots are withdrawn during reads, superseded responses are ignored, and 23 focused tests, TypeScript and scoped lint passed. The live existing-account SSO/Operator demonstration preserved separate roles and the unconfigured execution block. [Repeat steps and evidence limitations](patch-posture-identity-refresh-2026-12-15.md). The configured/permitted provider workflow, actual-provider qualification and identity/Phase 4 parents remain open.
+
 ## Current-provider execution authority - 6 November 2026
 
 This increment breaks down P4-08b.3d.6a.3p.3; it does not add multiple-organization SSO. Control One now consumes an optional single-provider current-authority contract. Verified sign-in and reviewed migration retain issuer/subject bindings in migration 0193. Scheduling, dispatch and the agent's existing under-APT-lock installation-start callback obtain new authenticated HTTPS decisions; they never substitute token validity for current authority. The provider decision restricts current enabled Control One identities and grants rather than creating permission.

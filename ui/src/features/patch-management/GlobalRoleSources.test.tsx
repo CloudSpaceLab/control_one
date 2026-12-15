@@ -101,3 +101,53 @@ it('shows the backend authority block without offering an execution override',as
  expect(screen.getByRole('status')).toHaveTextContent('This status does not authorize a patch');
  expect(screen.queryByRole('button',{name:/enable.*execution/i})).not.toBeInTheDocument();
 });
+
+it('withdraws the previous authority and grant snapshot while a refresh is pending',async()=>{
+ const user=userEvent.setup();
+ let finish!: (value: typeof fixture)=>void;
+ api.getGlobalRoleSources.mockResolvedValueOnce({...fixture,execution_authority:{authentication_backed:true,configured:false,binding_present:true,detail:'Unattended execution remains blocked.'}})
+  .mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+ render(<GlobalRoleSources userID="sso-user" onReviewed={vi.fn()}/>);
+ await screen.findByRole('heading',{name:'Unattended patch authority'});
+ await user.click(screen.getByRole('button',{name:'Refresh role sources'}));
+ expect(screen.getByRole('status')).toHaveTextContent('Refreshing role and authority evidence');
+ expect(screen.queryByRole('heading',{name:'Unattended patch authority'})).not.toBeInTheDocument();
+ expect(screen.queryByText('Effective global roles:')).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Record administrator ownership of viewer'})).not.toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Refresh role sources'})).toBeDisabled();
+ await act(async()=>{finish({...fixture,effective_roles:[],grants:[]});});
+ expect(screen.getByText('None')).toBeVisible();
+ expect(screen.queryByText(/Refreshing role and authority evidence/)).not.toBeInTheDocument();
+ expect(api.reviewGlobalRoleSource).not.toHaveBeenCalled();
+});
+
+it('keeps old evidence unavailable after a failed refresh and recovers on a fresh request',async()=>{
+ const user=userEvent.setup();
+ api.getGlobalRoleSources.mockResolvedValueOnce(fixture).mockRejectedValueOnce(new Error('untrusted raw failure')).mockResolvedValueOnce({...fixture,effective_roles:[],grants:[]});
+ render(<GlobalRoleSources userID="existing-user" onReviewed={vi.fn()}/>);
+ await screen.findByRole('button',{name:'Record administrator ownership of viewer'});
+ await user.click(screen.getByRole('button',{name:'Refresh role sources'}));
+ expect(await screen.findByRole('alert')).toHaveTextContent('Role source evidence is unavailable');
+ expect(screen.queryByText('Effective global roles:')).not.toBeInTheDocument();
+ expect(screen.queryByText('untrusted raw failure')).not.toBeInTheDocument();
+ await user.click(screen.getByRole('button',{name:'Refresh role sources'}));
+ expect(await screen.findByText('None')).toBeVisible();
+ expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+ expect(api.changeAdministratorRoleSource).not.toHaveBeenCalled();
+});
+
+it.each(['success','failure'])('ignores a superseded identity response with late %s',async(outcome)=>{
+ let finish!: (value: typeof fixture)=>void;
+ let fail!: (reason: Error)=>void;
+ api.getGlobalRoleSources.mockImplementationOnce(()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject;}))
+  .mockResolvedValueOnce({...fixture,effective_roles:['operator'],grants:[]});
+ const {rerender}=render(<GlobalRoleSources userID="old-user" onReviewed={vi.fn()}/>);
+ rerender(<GlobalRoleSources userID="current-user" onReviewed={vi.fn()}/>);
+ expect(await screen.findByText('operator')).toBeVisible();
+ await act(async()=>{if(outcome==='success')finish(fixture);else fail(new Error('late old-user error'));});
+ expect(screen.getByText('operator')).toBeVisible();
+ expect(screen.queryByText('viewer')).not.toBeInTheDocument();
+ expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+ expect(api.reviewGlobalRoleSource).not.toHaveBeenCalled();
+ expect(api.getGlobalRoleSources.mock.calls.map(call=>call[0])).toEqual(['old-user','current-user']);
+});
