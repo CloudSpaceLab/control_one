@@ -20,15 +20,80 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/auth"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/config"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/ipintel"
+	"github.com/CloudSpaceLab/control_one/controlplane/internal/migrate"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/offlinebundle"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/storage"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/threatintel"
 )
+
+func TestPostgresOfflineBundlePublishesBeforeReassessment(t *testing.T) {
+	dsn := os.Getenv("CONTROLONE_ADVISORY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("dedicated PostgreSQL advisory test database required")
+	}
+	ctx := context.Background()
+	store, err := storage.New(zap.NewNop(), config.DatabaseConfig{URL: dsn, ApplyMigrations: true}, storage.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NoError(t, migrate.Apply(ctx, store.DB()))
+	tenant, node := uuid.New(), uuid.New()
+	_, err = store.CreateTenant(ctx, &storage.Tenant{ID: tenant, Name: "advisory-" + tenant.String()})
+	require.NoError(t, err)
+	_, err = store.CreateNode(ctx, &storage.Node{ID: node, TenantID: tenant, Hostname: "advisory-" + node.String()})
+	require.NoError(t, err)
+	arch := "amd64"
+	require.NoError(t, store.ReplaceNodePackages(ctx, node, []storage.NodePackage{{
+		NodeID: node, Name: "openssl", Version: "3.0.2-0ubuntu1.14", Source: "apt", Arch: &arch,
+	}}))
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	root := t.TempDir()
+	s := &Server{
+		logger: zap.NewNop(), store: store, offlineContentRoot: root,
+		cfg: &config.Config{OfflineContent: config.OfflineContentConfig{
+			Enabled: true, RootDir: root, PublicKeyFile: writeOfflinePublicKey(t, pub), MaxBundleBytes: 10 << 20,
+		}},
+	}
+	authContext := context.WithValue(ctx, auth.ContextKeyPrincipal, &auth.Principal{Subject: "advisory-integration-admin", Roles: []string{roleAdmin}})
+	request := func(path string, body []byte, wantCode int) string {
+		t.Helper()
+		requestContext, cancel := context.WithTimeout(authContext, 5*time.Second)
+		defer cancel()
+		req := httptest.NewRequestWithContext(requestContext, http.MethodPost, path+"?tenant_id="+tenant.String(), bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		if wantCode == http.StatusCreated {
+			s.handleOfflineBundles(rec, req)
+		} else {
+			s.handleOfflineBundleSubroutes(rec, req)
+		}
+		require.Equal(t, wantCode, rec.Code, rec.Body.String())
+		require.NoError(t, requestContext.Err(), "request should finish without waiting for its own publication lease")
+		assessment, err := store.GetLatestNodeAssessment(ctx, tenant, node)
+		require.NoError(t, err)
+		require.NotNil(t, assessment)
+		var evidence nodeAssessmentEvidence
+		require.NoError(t, json.Unmarshal(assessment.Evidence, &evidence))
+		require.NotEmpty(t, evidence.FeedGeneration)
+		require.NoError(t, store.CheckVulnerabilityPublication(ctx, evidence.FeedGeneration))
+		require.NotContains(t, evidence.Reasons, "published_feed_generation_mismatch")
+		return evidence.FeedGeneration
+	}
+	path := "/api/v1/offline-bundles"
+	bundle := "ubuntu-advisories-" + tenant.String()
+	now := time.Now().UTC()
+	first := request(path, makeServerVulnerabilityBundle(t, priv, bundle, "1", 1, now), http.StatusCreated)
+	second := request(path, makeServerVulnerabilityBundle(t, priv, bundle, "2", 2, now), http.StatusCreated)
+	require.NotEqual(t, first, second)
+	rollback, err := json.Marshal(map[string]any{"bundle_id": bundle, "sequence": 1})
+	require.NoError(t, err)
+	require.Equal(t, first, request(path+"/"+bundle+"/rollback", rollback, http.StatusOK))
+}
 
 func TestOfflineBundleImportRecordsAuditAndEnablesOfflineEnrichment(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

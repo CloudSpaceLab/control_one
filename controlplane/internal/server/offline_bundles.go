@@ -231,6 +231,11 @@ func (s *Server) importOfflineBundle(w http.ResponseWriter, r *http.Request, pri
 			"sequence":  receipt.Sequence,
 			"warnings":  receipt.Warnings,
 		})
+		if err := s.publishVulnerabilityGeneration(r.Context()); err != nil {
+			http.Error(w, "content publication evidence unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		releasePublication()
 		s.importOfflineVulnerabilityFeedFindings(r.Context(), tenantID, receipt)
 		s.syncOfflineContentPacks(r.Context(), tenantID, receipt)
 		writeJSON(w, http.StatusCreated, newOfflineBundleResponse(*row))
@@ -309,6 +314,11 @@ func (s *Server) rollbackOfflineBundle(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 		s.auditOfflineBundleAction(r.Context(), tenantID, &row.ID, principal, "rollback", "ok", "", map[string]any{"bundle_id": receipt.BundleID, "sequence": receipt.Sequence})
+		if err := s.publishVulnerabilityGeneration(r.Context()); err != nil {
+			http.Error(w, "content publication evidence unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		releasePublication()
 		s.importOfflineVulnerabilityFeedFindings(r.Context(), tenantID, receipt)
 		writeJSON(w, http.StatusOK, newOfflineBundleResponse(*row))
 		return
