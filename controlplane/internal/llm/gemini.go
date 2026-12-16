@@ -25,7 +25,9 @@ type geminiRequest struct {
 }
 
 type geminiGenerationConfig struct {
-	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
+	ResponseMIMEType   string         `json:"responseMimeType,omitempty"`
+	ResponseJSONSchema map[string]any `json:"responseJsonSchema,omitempty"`
+	MaxOutputTokens    int            `json:"maxOutputTokens,omitempty"`
 }
 
 type geminiContent struct {
@@ -91,19 +93,24 @@ func (c *GeminiClient) Generate(ctx context.Context, req Request) (Response, err
 	if strings.TrimSpace(req.System) != "" {
 		payload.SystemInstruction = &geminiContent{Parts: []geminiPart{{Text: req.System}}}
 	}
-	if req.MaxTokens > 0 {
+	if req.MaxTokens > 0 || len(req.JSONSchema) > 0 {
 		payload.GenerationConfig = &geminiGenerationConfig{MaxOutputTokens: req.MaxTokens}
+		if len(req.JSONSchema) > 0 {
+			payload.GenerationConfig.ResponseMIMEType = "application/json"
+			payload.GenerationConfig.ResponseJSONSchema = req.JSONSchema
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return Response{}, fmt.Errorf("marshal: %w", err)
 	}
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", base, url.PathEscape(model), url.QueryEscape(c.Config.APIKey))
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, url.PathEscape(model))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return Response{}, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", c.Config.APIKey)
 
 	resp, err := c.HTTPClient.Do(httpReq)
 	if err != nil {
@@ -116,6 +123,9 @@ func (c *GeminiClient) Generate(ctx context.Context, req Request) (Response, err
 	}
 	var out geminiResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
+		if resp.StatusCode >= http.StatusBadRequest {
+			return Response{}, ProviderError{Provider: "google", StatusCode: resp.StatusCode}
+		}
 		return Response{}, fmt.Errorf("decode (status %d): %w", resp.StatusCode, err)
 	}
 	if out.Error != nil {

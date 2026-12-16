@@ -34,10 +34,10 @@ import { useTenant } from '../providers/TenantProvider';
 import { useAuth } from '../providers/AuthProvider';
 import { classifyValue } from '../lib/entity';
 import { formatBytes } from '../lib/format';
-import { buildAlertForensicReport } from '../lib/alertForensicReport';
+import { buildAlertForensicExport, forensicWithheldNotice, type AlertForensicFormat } from '../lib/alertForensicReport';
 import { saveBlob } from '../lib/download';
 import { CORRELATION_RULE_TEMPLATES, correlationRuleTemplate } from '../lib/correlationTemplates';
-import type { Alert, AlertDispositionValue, CorrelationCondition, CorrelationRule, SOCCase, UpdateAlertDispositionPayload } from '../lib/api';
+import type { Alert, AlertAIReview, AlertDispositionValue, CorrelationCondition, CorrelationRule, SOCCase, UpdateAlertDispositionPayload } from '../lib/api';
 import type { ColumnDef, SortingState } from '@tanstack/react-table';
 
 type PageTab = 'alerts' | 'rules';
@@ -372,7 +372,7 @@ export function Alerts(): JSX.Element {
   const [untilDate, setUntilDate] = useState('');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [sorting, setSorting] = useState<SortingState>([{ id: 'opened_at', desc: true }]);
+  const [sorting, setSorting] = useState<SortingState>([{ id: 'last_seen_at', desc: true }]);
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
   const [criticalTotal, setCriticalTotal] = useState(0);
@@ -502,7 +502,7 @@ export function Alerts(): JSX.Element {
   }, [alerts, bulkWorking, client, refresh, selectedAlertIds]);
 
   const bulkResolveFalsePositive = useCallback(async () => {
-    const targets = alerts.filter((alert) => selectedAlertIds.has(alert.id));
+    const targets = alerts.filter((alert) => selectedAlertIds.has(alert.id) && alert.state !== 'resolved');
     const reason = bulkReason.trim();
     if (targets.length === 0 || !reason || bulkWorking) return;
     setBulkWorking(true);
@@ -516,7 +516,7 @@ export function Alerts(): JSX.Element {
       setBulkReason('');
       await refresh();
     } catch (err) {
-      setAlertActionError(errorMessage(err, 'Bulk resolution failed.'));
+      setAlertActionError(errorMessage(err, 'Bulk disposition failed.'));
     } finally {
       setBulkWorking(false);
     }
@@ -537,12 +537,16 @@ export function Alerts(): JSX.Element {
     }
   };
 
-  const reviewAlert = async (id: string, action: 'approve_close' | 'reopen') => {
+  const reviewAlert = async (id: string, action: 'approve_close' | 'reopen', dispositionUpdatedAt?: string) => {
     setResolvingAlert(true);
     setResolveError(null);
     setAlertActionError(null);
     try {
-      await client.reviewAlert(id, action);
+      if (action === 'approve_close') {
+        await client.reviewAlert(id, action, dispositionUpdatedAt);
+      } else {
+        await client.reviewAlert(id, action);
+      }
       setResolveTargetId(null);
       await refresh();
     } catch (err) {
@@ -855,6 +859,19 @@ export function Alerts(): JSX.Element {
       },
     },
     {
+      id: 'last_seen_at',
+      accessorFn: (alert) => {
+        const value = contextString(alert.context ?? {}, 'last_seen_at');
+        return value && Number.isFinite(Date.parse(value)) ? value : alert.opened_at;
+      },
+      header: 'Last seen',
+      cell: ({ getValue }) => (
+        <span className="font-mono text-xs tabular-nums text-text-secondary" title={formatAlertContextTime(getValue() as string)}>
+          {timeAgo(getValue() as string)}
+        </span>
+      ),
+    },
+    {
       accessorKey: 'opened_at',
       header: 'Opened',
       cell: ({ getValue }) => (
@@ -873,6 +890,7 @@ export function Alerts(): JSX.Element {
           <div className="flex flex-col items-start gap-1">
             <StatusTag tone={stateTone(s)}>{s}</StatusTag>
             {disposition ? <StatusTag tone={disposition.tone}>{disposition.value}</StatusTag> : null}
+            {s !== 'resolved' && row.original.disposition?.reason?.trim() ? <StatusTag tone="warning">Pending supervisor approval</StatusTag> : null}
           </div>
         );
       },
@@ -1193,15 +1211,15 @@ export function Alerts(): JSX.Element {
                 <Input
                   value={bulkReason}
                   onChange={(event) => setBulkReason(event.target.value)}
-                  placeholder="Reason for false-positive resolution"
-                  aria-label="Bulk resolution reason"
+                  placeholder="Evidence reason for false-positive disposition"
+                  aria-label="Bulk disposition reason"
                   className="min-w-[18rem] flex-1"
                 />
                 <Button type="button" variant="secondary" size="sm" disabled={bulkWorking || !alerts.some((alert) => selectedAlertIds.has(alert.id) && alert.state === 'open')} onClick={() => void bulkAck()}>
                   Ack selected
                 </Button>
                 <Button type="button" variant="outline" size="sm" disabled={bulkWorking || !bulkReason.trim()} onClick={() => void bulkResolveFalsePositive()}>
-                  Resolve selected as false positive
+                  Submit selected as false positive
                 </Button>
               </div>
             ) : null}
@@ -1644,14 +1662,15 @@ export function Alerts(): JSX.Element {
         ) : null}
       </ConfirmModal>
 
-<ResolveAlertModal
+      <ResolveAlertModal
+        key={resolveTargetId}
         alert={resolveTarget}
         open={resolveTargetId !== null && resolveTarget !== null}
         resolving={resolvingAlert}
         error={resolveError}
         onConfirm={(payload) => { if (resolveTarget) void resolve(resolveTarget.id, payload); }}
         canReview={canReviewAlerts}
-        onReview={(action) => { if (resolveTarget) void reviewAlert(resolveTarget.id, action); }}
+        onReview={(action) => { if (resolveTarget) void reviewAlert(resolveTarget.id, action, resolveTarget.disposition?.updated_at); }}
         onCancel={() => {
           setResolveTargetId(null);
           setResolveError(null);
@@ -1910,12 +1929,105 @@ function criticalPlaybook(category: string, alert: Alert): {
   }
 }
 
-function AlertForensicExport({ alert }: { alert: Alert }) {
+
+type ForensicAIDraft = { draft: AlertAIReview; snapshot: string };
+
+function useForensicAIReview(alert: Alert | null) {
   const client = useApiClient();
-  const { tenants } = useTenant();
-  const [exporting, setExporting] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const [aiReview, setAIReview] = useState<ForensicAIDraft>();
+  const [includeDraft, setIncludeDraft] = useState(false);
   const [error, setError] = useState('');
 
+  const generateReview = async () => {
+    if (!alert) return;
+    setReviewing(true);
+    setError('');
+    setAIReview(undefined);
+    setIncludeDraft(false);
+    try {
+      const current = await client.getAlert(alert.id);
+      if (current.id !== alert.id || current.tenant_id !== alert.tenant_id) {
+        throw new Error('The server returned a different alert.');
+      }
+      const draft = await client.generateAlertAIReview(current.id);
+      const latest = await client.getAlert(current.id);
+      const snapshot = JSON.stringify(current);
+      if (JSON.stringify(latest) !== snapshot) {
+        throw new Error('The alert changed during review. Generate a fresh draft.');
+      }
+      setAIReview({ draft, snapshot });
+    } catch (err) {
+      setError('Could not generate AI review. ' + errorMessage(err, 'Try again.'));
+    } finally {
+      setReviewing(false);
+    }
+  };
+
+  return { aiReview, reviewing, includeDraft, setIncludeDraft, generateReview, error };
+}
+
+function AlertAIReviewResult({ draft }: { draft: AlertAIReview }) {
+  return (
+    <div className="space-y-2 text-sm text-text-secondary">
+      {draft.facts?.length ? (
+        <>
+          <p className="font-semibold text-foreground">Recorded facts</p>
+          <ul className="list-disc space-y-1 pl-5">
+            {draft.facts.map((fact) => <li key={fact}>{fact}</li>)}
+          </ul>
+        </>
+      ) : null}
+      {draft.evidence_limit ? <p className="text-state-warning">{draft.evidence_limit}</p> : null}
+      {draft.withheld_findings ? <p role="status" className="text-state-warning">{forensicWithheldNotice(draft.withheld_findings)}</p> : null}
+      {draft.next_check ? <p><strong>Next check, not performed</strong> · {draft.next_check}</p> : null}
+      {draft.review ? (
+        <>
+          <p className="font-semibold text-foreground">Google Gemini draft · analyst approval pending</p>
+          <p className="whitespace-pre-wrap">{draft.review}</p>
+          <p>Citations: {draft.citations.join(', ')}</p>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function AlertAIReviewPanel({ review }: {
+  review: ReturnType<typeof useForensicAIReview>;
+}) {
+  const { aiReview, reviewing, includeDraft, setIncludeDraft, generateReview, error } = review;
+  return (
+    <section aria-label="AI review summary" className="space-y-3 rounded-lg border border-border-subtle bg-surface p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-foreground">AI review</h3>
+        <Button type="button" variant="outline" size="sm" disabled={reviewing} loading={reviewing} onClick={() => void generateReview()}>
+          Run AI Review
+        </Button>
+      </div>
+      {aiReview ? (
+        <div className="space-y-2 text-sm text-text-secondary">
+          <AlertAIReviewResult draft={aiReview.draft} />
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={includeDraft} onChange={(event) => setIncludeDraft(event.target.checked)} />
+            {aiReview.draft.review ? "Include the AI draft in PDF or HTML" : "Include the evidence assessment in PDF or HTML"}
+          </label>
+        </div>
+      ) : null}
+      {error ? <p role="alert" className="text-sm text-state-critical">{error}</p> : null}
+    </section>
+  );
+}
+
+function AlertForensicExport({ alert, linkedCase, aiReview }: {
+  alert: Alert;
+  linkedCase?: SOCCase | null;
+  aiReview?: ForensicAIDraft;
+}) {
+  const client = useApiClient();
+  const { tenants } = useTenant();
+  const [format, setFormat] = useState<AlertForensicFormat>('html');
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState('');
   const exportReport = async () => {
     setExporting(true);
     setError('');
@@ -1926,7 +2038,16 @@ function AlertForensicExport({ alert }: { alert: Alert }) {
       }
       const tenantName = tenants.find((tenant) => tenant.id === current.tenant_id)?.name ?? '';
       const filenameId = current.id.replace(/[^a-zA-Z0-9-]/g, '_');
-      saveBlob(buildAlertForensicReport(current, tenantName, new Date()), `control-one-alert-${filenameId}-forensic-report.html`);
+      const reviewFormat = format === 'pdf' || format === 'html';
+      const includedReview = reviewFormat ? aiReview : undefined;
+      if (includedReview && includedReview.snapshot !== JSON.stringify(current)) {
+        throw new Error('The alert changed. Generate a fresh AI draft before exporting it.');
+      }
+      const report = await buildAlertForensicExport(current, tenantName, new Date(), format, {
+        linkedCase,
+        aiReview: includedReview?.draft,
+      });
+      saveBlob(report, `control-one-alert-${filenameId}-forensic-report.${format}`);
     } catch (err) {
       setError(`Could not export the forensic report. ${errorMessage(err, 'Try again.')}`);
     } finally {
@@ -1936,10 +2057,25 @@ function AlertForensicExport({ alert }: { alert: Alert }) {
 
   return (
     <div className="space-y-1">
-      <Button type="button" variant="outline" size="sm" loading={exporting} disabled={exporting} onClick={() => void exportReport()}>
-        <Download aria-hidden="true" /> Export forensic report
-      </Button>
-      <p className="text-xs text-text-muted">Downloads a printable HTML report with the alert’s recorded evidence.</p>
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
+          Export format
+          <select
+            className="h-8 rounded-md border border-border bg-surface px-2 text-sm text-text-primary"
+            value={format}
+            disabled={exporting}
+            onChange={(event) => setFormat(event.target.value as AlertForensicFormat)}
+          >
+            <option value="html">HTML</option>
+            <option value="pdf">PDF</option>
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+          </select>
+        </label>
+        <Button type="button" variant="outline" size="sm" loading={exporting} disabled={exporting} onClick={() => void exportReport()}>
+          <Download aria-hidden="true" /> Export forensic report
+        </Button>
+      </div>
       {error ? <p role="alert" className="text-sm text-state-critical">{error}</p> : null}
     </div>
   );
@@ -2012,6 +2148,8 @@ function ResolveAlertModal({
   const [linkedCase, setLinkedCase] = useState<SOCCase | null>(null);
   const [containmentTaken, setContainmentTaken] = useState(false);
   const [mode, setMode] = useState<'engineer' | 'review'>('engineer');
+  const forensicAI = useForensicAIReview(alert);
+
 
   useEffect(() => {
     if (!open) return;
@@ -2033,8 +2171,8 @@ function ResolveAlertModal({
   const suppressMissing = disposition === 'suppressed' && suppressUntil.trim().length === 0;
   const suppressInvalid = suppressUntil.trim().length > 0 && Number.isNaN(Date.parse(suppressUntil));
   const evidenceMissing = disposition !== 'false_positive' && !containmentTaken && !associatedCase;
-  const confirmDisabled = !alert || reasonMissing || suppressMissing || suppressInvalid || evidenceMissing;
-  const reviewReady = Boolean(alert?.disposition?.value && alert.disposition.reason?.trim());
+  const confirmDisabled = !alert || alert.state === 'resolved' || reasonMissing || suppressMissing || suppressInvalid || evidenceMissing;
+  const reviewReady = Boolean(alert?.state !== 'resolved' && alert?.disposition?.value && alert.disposition.reason?.trim());
   const reviewActor = alertAssignedTo || alert?.acked_by || 'Unassigned analyst';
 
   const handleConfirm = () => {
@@ -2053,25 +2191,31 @@ function ResolveAlertModal({
     <Dialog open={open} onOpenChange={(next) => { if (!next && !resolving) onCancel(); }}>
       <DialogContent className="max-h-[85vh] max-w-4xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{mode === 'review' && canReview ? 'Review alert disposition' : 'Resolve alert with evidence'}</DialogTitle>
+          <DialogTitle>{mode === 'review' ? (canReview ? 'Review alert disposition' : 'AI review') : 'Resolve alert with evidence'}</DialogTitle>
           <DialogDescription>
-            {mode === 'review' && canReview
-              ? 'Confirm the analyst decision or return the alert for more investigation.'
-              : 'Record what happened, what was done, and the evidence for the disposition.'}
+            {mode === 'review'
+              ? (canReview ? 'Review the analyst findings and AI draft before deciding on the alert.' : 'Generate a cited draft from retained evidence.')
+              : 'Record what happened and submit the evidence for supervisor approval.'}
           </DialogDescription>
         </DialogHeader>
 
-        {alert ? <AlertForensicExport key={alert.id} alert={alert} /> : null}
+        {alert ? (
+          <AlertForensicExport
+            alert={alert}
+            linkedCase={associatedCase}
+            aiReview={forensicAI.includeDraft ? forensicAI.aiReview : undefined}
+          />
+        ) : null}
 
-        {canReview && alert ? (
-          <div className="inline-flex w-fit rounded-md border border-border-subtle bg-surface p-1" aria-label="Alert workflow mode">
-            <Button type="button" size="sm" variant={mode === 'review' ? 'primary' : 'ghost'} onClick={() => setMode('review')}>Supervisor review</Button>
-            <Button type="button" size="sm" variant={mode === 'engineer' ? 'primary' : 'ghost'} onClick={() => setMode('engineer')}>Engineer view</Button>
+        {alert ? (
+          <div className="inline-flex w-fit rounded-md border border-border-subtle bg-surface p-1" role="group" aria-label="Alert workflow mode">
+            <Button type="button" size="sm" variant={mode === 'review' ? 'primary' : 'ghost'} aria-pressed={mode === 'review'} onClick={() => setMode('review')}>{canReview ? 'Supervisor review' : 'AI review'}</Button>
+            <Button type="button" size="sm" variant={mode === 'engineer' ? 'primary' : 'ghost'} aria-pressed={mode === 'engineer'} onClick={() => setMode('engineer')}>Engineer view</Button>
           </div>
         ) : null}
 
-        {alert && plan ? mode === 'review' && canReview ? (
-          <div className="space-y-4">
+        {alert && plan ? mode === 'review' ? canReview ? (
+          <section className="space-y-4" aria-label="Supervisor review summary">
             <div className="rounded-lg border border-border-subtle bg-elevated p-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
@@ -2087,11 +2231,13 @@ function ResolveAlertModal({
             </div>
 
             <div className="rounded-lg border border-border-subtle bg-surface p-4">
-              <p className="text-xs uppercase tracking-wide text-text-muted">Evidence</p>
+              <h3 className="text-sm font-semibold text-foreground">Analyst evidence and disposition</h3>
               {alert.disposition ? (
                 <>
                   <div className="mt-2">
                     <StatusTag tone={dispositionTone(alert.disposition.value)}>{dispositionLabel(alert.disposition.value)}</StatusTag>
+                    {reviewReady ? <StatusTag tone="warning">Pending supervisor approval</StatusTag> : null}
+                    {alert.state === 'resolved' && alert.context?.supervisor_review ? <StatusTag tone="healthy">Supervisor approved</StatusTag> : null}
                   </div>
                   <p className="mt-3 whitespace-pre-wrap text-sm text-text-secondary">
                     {alert.disposition.reason || 'No evidence recorded.'}
@@ -2111,6 +2257,8 @@ function ResolveAlertModal({
               </Button>
             ) : null}
 
+            <AlertAIReviewPanel review={forensicAI} />
+
             <div className="grid gap-2 sm:grid-cols-2">
               <Button type="button" variant="primary" loading={resolving} disabled={!reviewReady || resolving} onClick={() => onReview('approve_close')}>
                 Approve & close
@@ -2119,11 +2267,11 @@ function ResolveAlertModal({
                 Reopen
               </Button>
             </div>
-            {!reviewReady ? (
+            {!reviewReady && alert.state !== 'resolved' ? (
               <p className="text-xs text-state-warning">Disposition and evidence are required before approval.</p>
             ) : null}
-          </div>
-        ) : (
+          </section>
+        ) : <AlertAIReviewPanel review={forensicAI} /> : (
           <div className="grid gap-4 lg:grid-cols-[1fr_18rem]">
             <div className="space-y-3">
               <div className="rounded-lg border border-border-subtle bg-elevated p-3">

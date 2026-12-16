@@ -78,6 +78,7 @@ const mocks = vi.hoisted(() => {
       getNode: vi.fn().mockResolvedValue({ id: 'node-1', tenant_id: 'tenant-1', hostname: 'demo-system.local' }),
       listAlerts,
       getAlert,
+      generateAlertAIReview: vi.fn(),
       ackAlert,
       updateAlertDisposition,
       reviewAlert,
@@ -368,6 +369,7 @@ describe('Alerts page failure states', () => {
       disposition: {
         value: 'true_positive' as const,
         reason: 'Contained source and linked evidence.',
+        updated_at: '2026-06-08T00:06:00Z',
       },
     };
     mocks.listAlerts.mockResolvedValue(paginated([reviewed]));
@@ -381,7 +383,7 @@ describe('Alerts page failure states', () => {
     expect(within(dialog).queryByText(/recommended resolution actions/i)).not.toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: /approve & close/i }));
-    expect(mocks.reviewAlert).toHaveBeenCalledWith('alert-1', 'approve_close');
+    expect(mocks.reviewAlert).toHaveBeenCalledWith('alert-1', 'approve_close', '2026-06-08T00:06:00Z');
   });
 
   it('lets an admin reopen a resolved alert for more investigation', async () => {
@@ -611,6 +613,18 @@ describe('alertResolutionFacts', () => {
 });
 
 describe('contextual alert review routes', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.currentTenantId = 'tenant-1';
+    mocks.currentRoles = ['operator'];
+    mocks.tenantList = [{ id: 'tenant-1', name: 'Bank Tenant', created_at: '2026-01-01T00:00:00Z' }];
+    mocks.listAlerts.mockResolvedValue(paginated([alertRow]));
+    mocks.getAlert.mockResolvedValue(alertRow);
+    mocks.listCorrelationRules.mockResolvedValue(paginated([ruleRow]));
+    mocks.listSOCCases.mockResolvedValue(paginated([]));
+    mocks.apiClient.getNode.mockReset().mockResolvedValue({ id: 'node-1', tenant_id: 'tenant-1', hostname: 'demo-system.local' });
+  });
+
   it.each(['/nodes', '/security/network?tab=blocks', '/audit?q=a%26b&tag=one&tag=two&fromAlert=old&fromAlert=older#events'])('adds return context idempotently to %s', (destination) => {
     const id = 'alert /?&=+#é';
     const result = withAlertReturnContext(withAlertReturnContext(destination, id), id);
@@ -621,6 +635,16 @@ describe('contextual alert review routes', () => {
     original.searchParams.delete('fromAlert');
     url.searchParams.delete('fromAlert');
     expect(url.href).toBe(original.href);
+  });
+
+  it('requests the newest activity first and keeps the Opened column', async () => {
+    renderAlerts();
+    await screen.findByRole('row', { name: /critical ssh burst/i });
+    expect(mocks.listAlerts).toHaveBeenCalledWith(expect.objectContaining({
+      sortBy: 'last_seen_at', sortOrder: 'desc',
+    }));
+    expect(screen.getByRole('columnheader', { name: 'Last seen' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Opened' })).toBeInTheDocument();
   });
 
   it('resolves the recorded node to its system name in the summary card', async () => {
@@ -642,7 +666,54 @@ describe('contextual alert review routes', () => {
     expect(mocks.ackAlert).not.toHaveBeenCalled();
   });
 
-  it('downloads a fresh forensic report with inert evidence and a chronological timeline', async () => {
+  it('keeps a cited AI draft in the supervisor summary and includes it in a selected export', async () => {
+    const user = userEvent.setup();
+    mocks.currentRoles = ['admin'];
+    mocks.apiClient.generateAlertAIReview.mockResolvedValueOnce({
+      review: 'Observed an authentication failure [E1].', citations: ['E1'],
+      reviewed: 1, retained: 1, model: 'gemini-test', withheld_findings: 1,
+    });
+    renderAlerts();
+
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    const summary = screen.getByRole('region', { name: 'Supervisor review summary' });
+    expect(within(summary).getByText('Analyst evidence and disposition')).toBeInTheDocument();
+    const ai = within(summary).getByRole('region', { name: 'AI review summary' });
+    await user.click(within(ai).getByRole('button', { name: 'Run AI Review' }));
+    expect(await within(ai).findByText('Citations: E1')).toBeInTheDocument();
+    expect(within(ai).getByRole('status')).toHaveTextContent('One Gemini finding was withheld');
+    await user.click(within(ai).getByRole('checkbox', { name: 'Include the AI draft in PDF or HTML' }));
+
+    await user.click(screen.getByRole('button', { name: 'Engineer view' }));
+    expect(screen.queryByRole('button', { name: 'Run AI Review' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Supervisor review' }));
+    expect(screen.getByRole('checkbox', { name: 'Include the AI draft in PDF or HTML' })).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
+    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), 'control-one-alert-alert-1-forensic-report.html'));
+    const blob = vi.mocked(saveBlob).mock.lastCall![0];
+    const html = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+    expect(html).toContain('Observed an authentication failure [E1].');
+    expect(html).toContain('One Gemini finding was withheld');
+    expect(html).toContain('AI evidence citations: <a href="#E1">E1</a>');
+  });
+
+  it('keeps AI review available to operators without supervisor actions', async () => {
+    const user = userEvent.setup();
+    renderAlerts();
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    expect(screen.getByRole('button', { name: 'Engineer view' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('button', { name: 'AI review' }));
+    expect(screen.getByRole('button', { name: 'Run AI Review' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve & close' })).not.toBeInTheDocument();
+  });
+
+  it('downloads a fresh forensic report with inert evidence and newest-first evidence', async () => {
     const current: Alert = {
       ...alertRow,
       source: 'ip_behavior',
@@ -651,7 +722,11 @@ describe('contextual alert review routes', () => {
         confidence: 100, src_ip: '10.254.14.101', reasons: ['Threat intelligence match'],
         analyst_notes: [{ note: 'Verify against gateway logs' }],
         evidence_refs: [{ timestamp: '2026-06-07T23:59:00Z', type: 'web.request', request_id: 'test-request' }],
-        contributing_events: [{ timestamp: '2026-06-08T00:00:20Z', message: '<script>attack()</script>' }],
+        contributing_events: [
+          { timestamp: '2026-06-08T00:00:20Z', message: '<script>attack()</script>' },
+          { timestamp: '2026-06-08T00:02:20Z', message: 'Newer event' },
+          { message: 'Undated event' },
+        ],
       },
       disposition: { value: 'true_positive', reason: 'Analyst reviewed source records' },
     };
@@ -671,12 +746,66 @@ describe('contextual alert review routes', () => {
     });
     const report = new DOMParser().parseFromString(html, 'text/html');
     expect(report.querySelector('script')).toBeNull();
+    expect(Array.from(report.querySelectorAll('h2'), (heading) => heading.textContent)).toEqual([
+      'Alert Overview and Detection', 'Investigation Summary', 'Evidence Collection and Coverage',
+      'Event Timeline', 'Correlation and Threat Analysis', 'AI Review and Analyst Findings',
+      'Impact, Response, and Next Steps', 'Final Disposition and Export Record',
+    ]);
+    expect(report.body.textContent).not.toContain('Unavailable');
+    expect(report.body.textContent).toContain('AI review: Not run.');
+
     expect(report.body.textContent).toContain('<script>attack()</script>');
     for (const text of ['100%', '10.254.14.101', 'Threat intelligence match', 'test-request', 'Bank Tenant', 'Analyst reviewed source records', 'Verify against gateway logs']) {
       expect(report.body.textContent).toContain(text);
     }
-    expect(report.querySelector('ol')?.textContent).toMatch(/Evidence reference 1.*Alert opened.*Contributing event 1/);
+    expect(report.querySelector('ol')?.textContent).toMatch(/Contributing event 2.*Contributing event 1.*Alert opened.*Evidence reference 1/);
+    expect(Array.from(report.querySelectorAll('h3[id^="E"]'), (heading) => heading.id)).toEqual(['E2', 'E1', 'E3']);
+    expect(report.querySelector('a[href="#E2"]')?.textContent).toBe('Contributing event 2');
+    expect(report.querySelector('#E2 + dl')?.textContent).toContain('Newer event');
     expect(JSON.parse(report.querySelector('pre')!.textContent!)).toEqual(current);
+  });
+
+  it.each([
+    ['csv', 'text/csv'],
+    ['json', 'application/json'],
+    ['pdf', 'application/pdf'],
+  ])('downloads forensic report as %s', async (format, mime) => {
+    const current: Alert = {
+      ...alertRow,
+      context: {
+        contributing_events: [{
+          timestamp: '2026-06-08T00:00:20Z', source_event_id: '1005',
+          message: '=2+2', event_id: 'event-1',
+        }],
+        evidence_refs: [{ request_id: 'req-1', path: '/some,"quoted"' }],
+      },
+    };
+    mocks.getAlert.mockResolvedValueOnce(current);
+    const user = userEvent.setup();
+    renderAlerts();
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Export format' }), format);
+    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
+    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(
+      expect.any(Blob), 'control-one-alert-alert-1-forensic-report.' + format,
+    ));
+    const blob = vi.mocked(saveBlob).mock.lastCall![0];
+    expect(blob.type).toContain(mime);
+    const data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+    if (format === 'json') expect(JSON.parse(data)).toEqual(current);
+    if (format === 'pdf') expect(data).toMatch(/^%PDF-/);
+    if (format === 'csv') {
+      expect(data).toContain('"alert summary"');
+      expect(data).toContain('"contributing event"');
+      expect(data).toContain('"evidence reference"');
+      expect(data).toContain("\"'=2+2\"");
+      expect(data).toContain('"/some,""quoted"""');
+    }
   });
 
   it('does not download a report when the alert is no longer accessible', async () => {

@@ -122,7 +122,7 @@ func TestGeminiClientEncodesToolsAndParsesFunctionCalls(t *testing.T) {
 	var sawTool bool
 	var sawFunctionResponse bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.RawQuery, "key=test-key") {
+		if r.Header.Get("x-goog-api-key") == "test-key" && !r.URL.Query().Has("key") {
 			sawKey = true
 		}
 		var req map[string]any
