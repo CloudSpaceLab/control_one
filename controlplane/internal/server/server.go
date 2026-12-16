@@ -281,7 +281,7 @@ type Store interface {
 	GetAlert(context.Context, uuid.UUID) (*storage.Alert, error)
 	ListAlerts(context.Context, storage.AlertFilter, int, int) ([]storage.Alert, int, error)
 	AckAlert(context.Context, uuid.UUID, uuid.UUID) error
-	ResolveAlert(context.Context, uuid.UUID, uuid.UUID) error
+	ApproveAlert(context.Context, uuid.UUID, uuid.UUID, map[string]any) error
 	UpdateAlertDisposition(context.Context, uuid.UUID, storage.UpdateAlertDispositionParams) (*storage.Alert, error)
 	// Access requests.
 	CreateAccessRequest(context.Context, storage.CreateAccessRequestParams) (*storage.AccessRequest, error)

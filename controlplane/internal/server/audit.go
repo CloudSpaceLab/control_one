@@ -146,9 +146,7 @@ func (s *Server) recordAudit(ctx context.Context, principal *auth.Principal, ten
 			entry.ActorType = principal.Type
 			if strings.TrimSpace(principal.Subject) != "" {
 				entry.ActorType = "user"
-				if user, err := s.store.GetUserByExternalID(ctx, principal.Subject); err == nil && user != nil {
-					entry.ActorID = user.ID
-				}
+				entry.ActorID = principalStorageUserID(s, ctx, principal)
 			}
 		}
 		if _, err := s.store.CreateAuditLog(ctx, entry); err != nil {
