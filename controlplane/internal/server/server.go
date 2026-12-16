@@ -3388,9 +3388,10 @@ func New(logger *zap.Logger, cfg *config.Config, store Store, worker TaskQueue) 
 			logger.Error("init ldap provider", zap.Error(err))
 		} else {
 			s.ldapProvider = p
-			if roleStore, ok := store.(auth.LDAPSessionRoleStore); ok {
-				authMW.SetLDAPSessionVerifier(auth.NewLDAPSessionVerifier(p, roleStore))
-			}
+			// Missing source-aware storage must deny LDAP session authorization,
+			// never silently omit the current-directory session guard.
+			roleStore, _ := store.(auth.LDAPSessionRoleStore)
+			authMW.SetLDAPSessionVerifier(auth.NewLDAPSessionVerifier(p, roleStore))
 		}
 	}
 

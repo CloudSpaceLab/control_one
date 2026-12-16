@@ -17,11 +17,8 @@ type ldapRoleFixture struct {
 	tenant []string
 }
 
-func (f *ldapRoleFixture) GetGlobalRoleState(context.Context, uuid.UUID) (storage.GlobalRoleState, error) {
-	return storage.GlobalRoleState{Roles: f.global}, nil
-}
-func (f *ldapRoleFixture) ListTenantUserRoles(context.Context, uuid.UUID) ([]string, error) {
-	return f.tenant, nil
+func (f *ldapRoleFixture) ReadDirectorySessionRoleState(context.Context, uuid.UUID, string) (storage.DirectorySessionRoleState, error) {
+	return storage.DirectorySessionRoleState{GlobalRoles: f.global, DirectoryRoles: f.global, TenantRoles: f.tenant}, nil
 }
 
 // This test changes only an explicitly designated disposable directory group.

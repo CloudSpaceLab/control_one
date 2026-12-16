@@ -6,11 +6,58 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // ErrRoleSourceReviewRequired means an existing global assignment has no
 // trustworthy origin. Never infer that it is safe to remove or adopt it.
 var ErrRoleSourceReviewRequired = errors.New("global role source requires administrator review")
+
+// DirectorySessionRoleState keeps effective roles and their directory provenance
+// together so authentication cannot combine different reconciliation snapshots.
+type DirectorySessionRoleState struct {
+	GlobalRoles    []string
+	DirectoryRoles []string
+	TenantRoles    []string
+}
+
+// ReadDirectorySessionRoleState uses one MVCC snapshot and one observation time.
+// A concurrent reconciliation cannot provide newer provenance for older roles.
+// The email/provider check binds this read to the enabled session identity; it
+// is not a substitute for the separately tracked immutable directory binding.
+func (s *Store) ReadDirectorySessionRoleState(ctx context.Context, user uuid.UUID, email string) (DirectorySessionRoleState, error) {
+	var out DirectorySessionRoleState
+	if user == uuid.Nil || email == "" {
+		return out, errors.New("active directory identity required")
+	}
+	var ambiguous bool
+	var global, directory, tenant pq.StringArray
+	err := s.db.QueryRowContext(ctx, `WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS at)
+SELECT
+ EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id=u.id AND ur.tenant_id IS NULL AND
+   (NOT EXISTS(SELECT 1 FROM global_role_sources g WHERE g.assignment_id=ur.id)
+    OR EXISTS(SELECT 1 FROM global_role_sources g WHERE g.assignment_id=ur.id AND g.source='legacy_unknown'))),
+ ARRAY(SELECT DISTINCT lower(r.name) FROM user_roles ur JOIN roles r ON r.id=ur.role_id
+   WHERE ur.user_id=u.id AND ur.tenant_id IS NULL AND (ur.expires_at IS NULL OR ur.expires_at>observed.at)
+   AND EXISTS(SELECT 1 FROM global_role_sources g WHERE g.assignment_id=ur.id AND (g.expires_at IS NULL OR g.expires_at>observed.at)) ORDER BY lower(r.name)),
+ ARRAY(SELECT DISTINCT lower(r.name) FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN global_role_sources g ON g.assignment_id=ur.id
+   WHERE ur.user_id=u.id AND ur.tenant_id IS NULL AND g.source='directory'
+   AND (ur.expires_at IS NULL OR ur.expires_at>observed.at) AND (g.expires_at IS NULL OR g.expires_at>observed.at) ORDER BY lower(r.name)),
+ ARRAY(SELECT DISTINCT lower(r.name) FROM user_roles ur JOIN roles r ON r.id=ur.role_id
+   WHERE ur.user_id=u.id AND ur.tenant_id IS NOT NULL AND (ur.expires_at IS NULL OR ur.expires_at>observed.at) ORDER BY lower(r.name))
+FROM users u CROSS JOIN observed
+WHERE u.id=$1 AND u.auth_provider='ldap' AND u.disabled_at IS NULL AND lower(u.email)=lower($2)`, user, email).Scan(&ambiguous, &global, &directory, &tenant)
+	if err != nil {
+		return out, fmt.Errorf("active directory identity required: %w", err)
+	}
+	if ambiguous {
+		return out, ErrRoleSourceReviewRequired
+	}
+	out.GlobalRoles = append([]string{}, global...)
+	out.DirectoryRoles = append([]string{}, directory...)
+	out.TenantRoles = append([]string{}, tenant...)
+	return out, nil
+}
 
 // ListDirectoryGlobalRoles reads attributed directory grants only. Ambiguous
 // assignments block verification rather than being adopted as manual grants.

@@ -713,3 +713,4 @@ This is tested preparatory plumbing, not an enabled offline workflow. No offline
 
 
 Navigation clarification, 6 November: administrator user management is reached through the top-right **Profile menu → Users & roles**. **Account** opens personal identity information. Separating Account previously removed the only Users shortcut; the replacement administrator entry is restored and live-verified, with 11 existing navigation/account tests passing (P4-08b.3d.6a.3v.n). The primary sidebar stays focused on its existing destinations.
+16 December directory-session follow-up: P4-08b.3d.7a/.tls passed focused regression/concurrency/TLS checks and a real LDAP live app downgrade demonstration on isolated4175/API18445. Original directory membership restored and account signed out; main4173 was not redeployed. Immutable directory binding, queued authority and Phase4 remain open. [Evidence, version and repeat steps](patch-posture-directory-session-2026-12-16.md).

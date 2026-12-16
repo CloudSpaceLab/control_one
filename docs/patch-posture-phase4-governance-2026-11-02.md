@@ -154,3 +154,4 @@ Full Phase 4 remains open for measured service/reboot/compatibility outcomes and
 
 
 6 November 2026 scope correction: the owner withdrew the new multi-organization SSO expansion. Its connection/isolation/onboarding checklist additions, configurable Entra token-profile adapter, examples and design were removed. These are not Phase4 completion gates. Original single-provider API-token verification, recovery, routing, Account and callback fixes remain. Original acceptance requirements and deferred host/provider checks retain their existing status.
+16 December directory-session follow-up: P4-08b.3d.7a/.tls checked for the coherent role snapshot and repaired disposable TLS. Real LDAP group removal rejected the old CISO session; fresh sign-in showed Viewer and Users administration denied. Isolated4175 candidate only; parent identity/queued authority and Phase4 remain open. [Evidence and limitations](patch-posture-directory-session-2026-12-16.md).

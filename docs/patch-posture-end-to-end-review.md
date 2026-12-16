@@ -576,3 +576,4 @@ This is tested preparatory plumbing, not an enabled offline workflow. No offline
 
 
 6 November 2026 scope correction: the owner withdrew the new multi-organization SSO expansion. Its connection/isolation/onboarding checklist additions, configurable Entra token-profile adapter, examples and design were removed. These are not Phase4 completion gates. Original single-provider API-token verification, recovery, routing, Account and callback fixes remain. Original acceptance requirements and deferred host/provider checks retain their existing status.
+16 December identity concurrency follow-up: the LDAP mixed-snapshot privilege regression is fixed and qualified in isolated tests plus a live real-directory session downgrade demonstration. Only P4-08b.3d.7a/.tls close; immutable identity binding, queued authority, actual-provider qualification and Phase4 remain open. Main4173 was not redeployed. [Evidence and next action](patch-posture-directory-session-2026-12-16.md).
