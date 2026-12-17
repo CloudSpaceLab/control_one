@@ -1169,6 +1169,18 @@ export interface CreatePortRulePayload {
   enabled?: boolean;
 }
 
+export interface AlertAIReview {
+  withheld_findings?: number;
+  facts?: string[];
+  evidence_limit?: string;
+  next_check?: string;
+  review: string;
+  citations: string[];
+  retained: number;
+  reviewed: number;
+  model: string;
+}
+
 export interface Alert {
   id: string;
   tenant_id: string;
@@ -5381,6 +5393,13 @@ export class APIClient {
     );
   }
 
+  async generateAlertAIReview(id: string): Promise<AlertAIReview> {
+    return this.request<AlertAIReview>(
+      "/api/v1/alerts/" + encodeURIComponent(id) + "/forensic-review",
+      { method: "POST" },
+    );
+  }
+
   async getAlert(id: string): Promise<Alert> {
     return this.request<Alert>(`/api/v1/alerts/${encodeURIComponent(id)}`);
   }
@@ -5411,12 +5430,12 @@ export class APIClient {
     );
   }
 
-  async reviewAlert(id: string, action: 'approve_close' | 'reopen'): Promise<Alert> {
+  async reviewAlert(id: string, action: 'approve_close' | 'reopen', dispositionUpdatedAt?: string): Promise<Alert> {
     return this.request<Alert>(
       `/api/v1/alerts/${encodeURIComponent(id)}/review`,
       {
         method: "POST",
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, disposition_updated_at: dispositionUpdatedAt }),
       },
     );
   }

@@ -6234,8 +6234,10 @@ func (f *fakeStore) ListAlerts(_ context.Context, filter storage.AlertFilter, li
 	}
 	return out, total, nil
 }
-func (f *fakeStore) AckAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error     { return nil }
-func (f *fakeStore) ResolveAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error { return nil }
+func (f *fakeStore) AckAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error { return nil }
+func (f *fakeStore) ApproveAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ map[string]any) error {
+	return nil
+}
 func (f *fakeStore) UpdateAlertDisposition(_ context.Context, id uuid.UUID, params storage.UpdateAlertDispositionParams) (*storage.Alert, error) {
 	for i := range f.alerts {
 		if f.alerts[i].ID != id {
