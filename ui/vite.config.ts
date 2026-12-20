@@ -14,7 +14,9 @@ export default defineConfig(({ mode }) => {
   return {
   plugins: [consoleBaseRedirect(), react(), tailwindcss()],
   base: '/console/',
+  optimizeDeps: { include: ['jspdf'] },
   resolve: {
+    dedupe: ['react', 'react-dom'],
     alias: {
       '@': path.resolve(__dirname, './src'),
     },

@@ -55,6 +55,10 @@ func normalizeSecurityEvent(tenantID, nodeID uuid.UUID, ev *IngestedEvent) []Ing
 	case ev.Type == "web.request" || ev.Type == "web.error":
 		extra := structuredWebFields(ev)
 		return []IngestedEvent{newNormalizedSecurityEvent(tenantID, nodeID, ev, "web.request", "web", "request", outcomeForHTTPStatus(anyInt(extra["status_code"])), extra)}
+	case ev.Type == "conn.summary" || (strings.HasPrefix(ev.Type, "conn.") && strings.EqualFold(detailStringAny(ev, "state"), "LISTEN")):
+		// Summaries intentionally aggregate endpoints and listeners have no
+		// remote peer. Retain the original event without inventing a flow.
+		return nil
 	case strings.HasPrefix(ev.Type, "conn."):
 		return []IngestedEvent{newNormalizedSecurityEvent(tenantID, nodeID, ev, "network.connection", "network", "connection", "unknown", nil)}
 	case ev.Type == "db.query":

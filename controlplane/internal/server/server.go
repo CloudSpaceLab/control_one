@@ -2353,6 +2353,10 @@ func (s *Server) handleNodeResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid node id", http.StatusBadRequest)
 		return
 	}
+	if len(segments) >= 2 && len(segments) <= 5 && segments[1] == "investigations" {
+		s.handleServerInvestigation(w, r, nodeID, segments[2:])
+		return
+	}
 
 	if len(segments) == 2 && segments[1] == "retire" {
 		s.handleRetireNode(w, r, nodeID)

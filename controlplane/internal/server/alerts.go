@@ -339,7 +339,7 @@ func (s *Server) handleAlertSubroutes(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "A different signed-in supervisor must approve the analyst disposition.", http.StatusForbidden)
 				return
 			}
-			if alert.State == "resolved" || req.DispositionUpdatedAt != detailsString(disposition, "updated_at", "") {
+			if alert.State == "resolved" || alert.Context["supervisor_review"] != nil || req.DispositionUpdatedAt != detailsString(disposition, "updated_at", "") {
 				http.Error(w, "The alert or disposition changed. Refresh and review the current evidence.", http.StatusConflict)
 				return
 			}

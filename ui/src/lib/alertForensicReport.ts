@@ -1,4 +1,4 @@
-import type { Alert, AlertAIReview, SOCCase } from './api';
+import type { Alert, AlertAIReview, Node, SOCCase } from './api';
 
 type Evidence = Record<string, unknown>;
 type Field = readonly [string, unknown];
@@ -162,8 +162,10 @@ function renderAlertForensicReport(alert: Alert, tenantName: string, exportedAt:
             '<p>AI evidence citations: ' + options.aiReview.citations
               .map((id) => '<a href="#' + escapeHtml(id) + '">' + escapeHtml(id) + '</a>').join(', ') + '</p>'
           : '')
-      : paragraph('AI review: Not run. No model-generated findings are included.')) +
+      : paragraph('No AI review draft is included in this export.')) +
     '<h3>Recorded analyst findings</h3>' +
+    (!alert.disposition?.reason && !notes.some(note => scalar(note.note)) && !(linkedCase?.notes ?? []).some(note => scalar(note.note))
+      ? paragraph('No analyst findings recorded.') : '') +
     (alert.disposition?.reason ? paragraph(alert.disposition.reason) : '') +
     [...notes.map((note) => scalar(note.note)), ...(linkedCase?.notes ?? []).map((note) => note.note)].filter(Boolean).map(paragraph).join('') +
     paragraph('Root cause: Undetermined in the evidence reviewed for this report.');
@@ -204,6 +206,7 @@ function renderAlertForensicReport(alert: Alert, tenantName: string, exportedAt:
 export interface ForensicReportOptions {
   linkedCase?: SOCCase | null;
   aiReview?: AlertAIReview;
+  nodeSummary?: Node | null;
 }
 export function buildAlertForensicReport(alert: Alert, tenantName: string, exportedAt: Date, options: ForensicReportOptions = {}): Blob {
   return new Blob([renderAlertForensicReport(alert, tenantName, exportedAt, options)], { type: 'text/html;charset=utf-8' });
@@ -268,7 +271,7 @@ export async function buildAlertForensicExport(
       return new Blob([JSON.stringify(alert, null, 2), '\n'], { type: 'application/json;charset=utf-8' });
     case 'pdf': {
       const { buildAlertForensicPDF } = await import('./alertForensicPdf');
-      return buildAlertForensicPDF(renderAlertForensicReport(alert, tenantName, exportedAt, options));
+      return buildAlertForensicPDF(renderAlertForensicReport(alert, tenantName, exportedAt, options), options.nodeSummary);
     }
     case 'html':
       return buildAlertForensicReport(alert, tenantName, exportedAt, options);

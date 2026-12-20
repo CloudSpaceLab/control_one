@@ -1,4 +1,5 @@
 import type {TenantRoleChange,TenantRoleResponse} from '@/features/patch-management/tenantRoleTypes';
+import type { ForensicArtifact, InvestigationUpdate, ServerInvestigation } from '@/features/server-forensics/types';
 import type {OrganizationPolicy,OrganizationPolicyRecord,OrganizationPolicyResponse} from '@/features/patch-management/organizationTypes';
 import type {PatchReviewResponse,PatchReviewPolicy,PatchReviewPolicyRecord,PatchPriorityInput,PatchPriorityDecision,PatchFindingTracking} from '@/features/patch-management/reviewTypes';
 import type {PatchOperationsResponse,PatchReviewOperationsPolicy,PatchRetentionPreview} from '@/features/patch-management/operationsTypes';
@@ -5769,6 +5770,46 @@ export class APIClient {
         body: JSON.stringify({ bundle_id: bundleId, sequence }),
       },
     );
+  }
+
+  listServerInvestigations(nodeId: string) {
+    return this.request<ServerInvestigation[]>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations`);
+  }
+
+  getServerInvestigation(nodeId: string, id: string) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}`);
+  }
+
+  createServerInvestigation(nodeId: string, start: string, end: string, title?: string) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations`, {
+      method: 'POST', body: JSON.stringify({ start, end, title }),
+    });
+  }
+
+  updateServerInvestigation(nodeId: string, id: string, payload: InvestigationUpdate) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+  }
+
+  listForensicArtifacts(nodeId: string, id: string) {
+    return this.request<ForensicArtifact[]>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts`);
+  }
+
+  preserveForensicArtifact(nodeId: string, id: string, revision: number, kind: ForensicArtifact['kind'], bytes: Blob, evidenceID?: string) {
+    const query = new URLSearchParams({ revision: String(revision), kind });
+    if (evidenceID) query.set('evidence_id', evidenceID);
+    return this.request<ForensicArtifact>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts?${query}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes,
+    });
+  }
+
+  verifyForensicArtifact(nodeId: string, id: string, artifactID: string) {
+    return this.request<ForensicArtifact>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactID)}`);
+  }
+
+  downloadForensicArtifact(nodeId: string, id: string, artifactID: string) {
+    return this.download(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactID)}?download=1`);
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {

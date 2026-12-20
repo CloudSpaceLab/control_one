@@ -520,11 +520,14 @@ func (s *Store) ApproveAlert(ctx context.Context, id, by uuid.UUID, disposition 
 		return err
 	}
 	result, err := s.db.ExecContext(ctx, `
-        UPDATE alerts SET state = 'resolved', resolved_at = NOW(), resolved_by = $2::uuid,
+        UPDATE alerts SET state = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN state ELSE 'resolved' END,
+           resolved_at = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN NULL ELSE NOW() END,
+           resolved_by = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN NULL ELSE $2::uuid END,
            context = jsonb_set(context, '{supervisor_review}',
                jsonb_build_object('approved_by', $2::uuid, 'approved_at', NOW()))
          WHERE id = $1 AND state IN ('open','acked')
            AND context->'disposition' = $3::jsonb
+           AND NOT (coalesce(context, '{}'::jsonb) ? 'supervisor_review')
            AND nullif(context->'disposition'->>'updated_by', '') IS NOT NULL
            AND context->'disposition'->>'updated_by' <> ($2::uuid)::text
     `, id, by, expected)
@@ -547,7 +550,11 @@ func (s *Store) ReopenAlert(ctx context.Context, id uuid.UUID) error {
 		   SET state = CASE WHEN acked_at IS NULL THEN 'open' ELSE 'acked' END,
 		       resolved_at = NULL,
 		       resolved_by = NULL,
-           context = context - ARRAY['disposition','supervisor_review']
+           context = CASE WHEN jsonb_typeof(context->'supervisor_review') = 'object'
+             THEN jsonb_set(context - ARRAY['disposition','supervisor_review'], '{supervisor_review_history}',
+               CASE WHEN jsonb_typeof(context->'supervisor_review_history') = 'array'
+                 THEN context->'supervisor_review_history' ELSE '[]'::jsonb END || jsonb_build_array(context->'supervisor_review'))
+             ELSE context - ARRAY['disposition','supervisor_review'] END
 		 WHERE id = $1 AND state = 'resolved'
 	`, id)
 	return err
@@ -585,7 +592,11 @@ func (s *Store) UpdateAlertDisposition(ctx context.Context, id uuid.UUID, p Upda
 	result, err := s.db.ExecContext(ctx, `
         UPDATE alerts
            SET context = jsonb_set(
-               jsonb_set(coalesce(context, '{}'::jsonb), '{disposition}', $1::jsonb),
+               jsonb_set(CASE WHEN jsonb_typeof(context->'supervisor_review') = 'object'
+                 THEN jsonb_set(coalesce(context, '{}'::jsonb) - 'supervisor_review', '{supervisor_review_history}',
+                   CASE WHEN jsonb_typeof(context->'supervisor_review_history') = 'array'
+                     THEN context->'supervisor_review_history' ELSE '[]'::jsonb END || jsonb_build_array(context->'supervisor_review'))
+                 ELSE coalesce(context, '{}'::jsonb) - 'supervisor_review' END, '{disposition}', $1::jsonb),
                '{disposition_history}',
                CASE WHEN jsonb_typeof(context->'disposition_history') = 'array'
                     THEN context->'disposition_history' ELSE '[]'::jsonb END || jsonb_build_array($1::jsonb))

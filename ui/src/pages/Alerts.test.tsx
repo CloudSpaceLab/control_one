@@ -382,8 +382,24 @@ describe('Alerts page failure states', () => {
     expect(within(dialog).getByText(/contained source and linked evidence/i)).toBeInTheDocument();
     expect(within(dialog).queryByText(/recommended resolution actions/i)).not.toBeInTheDocument();
 
-    await user.click(within(dialog).getByRole('button', { name: /approve & close/i }));
+    await user.click(within(dialog).getByRole('button', { name: /approve & keep active/i }));
     expect(mocks.reviewAlert).toHaveBeenCalledWith('alert-1', 'approve_close', '2026-06-08T00:06:00Z');
+  });
+
+  it('shows an open approved true-positive without offering a second approval', async () => {
+    const user = userEvent.setup();
+    mocks.currentRoles = ['admin'];
+    const reviewed = { ...alertRow, state: 'open' as const,
+      context: { supervisor_review: { approved_by: 'supervisor-1', approved_at: '2026-06-08T00:07:00Z' } },
+      disposition: { value: 'true_positive' as const, reason: 'Evidence recorded.', updated_at: '2026-06-08T00:06:00Z' } };
+    mocks.listAlerts.mockResolvedValue(paginated([reviewed]));
+    mocks.getAlert.mockResolvedValue(reviewed);
+    renderAlerts();
+    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
+    const dialog = await screen.findByRole('dialog', { name: /review alert disposition/i });
+    expect(within(dialog).getByText('Supervisor approved')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /approve & keep active/i })).toBeDisabled();
+    expect(within(dialog).queryByText('Pending supervisor approval')).not.toBeInTheDocument();
   });
 
   it('lets an admin reopen a resolved alert for more investigation', async () => {
@@ -666,103 +682,19 @@ describe('contextual alert review routes', () => {
     expect(mocks.ackAlert).not.toHaveBeenCalled();
   });
 
-  it('keeps a cited AI draft in the supervisor summary and includes it in a selected export', async () => {
-    const user = userEvent.setup();
-    mocks.currentRoles = ['admin'];
-    mocks.apiClient.generateAlertAIReview.mockResolvedValueOnce({
-      review: 'Observed an authentication failure [E1].', citations: ['E1'],
-      reviewed: 1, retained: 1, model: 'gemini-test', withheld_findings: 1,
-    });
-    renderAlerts();
-
-    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
-    const summary = screen.getByRole('region', { name: 'Supervisor review summary' });
-    expect(within(summary).getByText('Analyst evidence and disposition')).toBeInTheDocument();
-    const ai = within(summary).getByRole('region', { name: 'AI review summary' });
-    await user.click(within(ai).getByRole('button', { name: 'Run AI Review' }));
-    expect(await within(ai).findByText('Citations: E1')).toBeInTheDocument();
-    expect(within(ai).getByRole('status')).toHaveTextContent('One Gemini finding was withheld');
-    await user.click(within(ai).getByRole('checkbox', { name: 'Include the AI draft in PDF or HTML' }));
-
-    await user.click(screen.getByRole('button', { name: 'Engineer view' }));
-    expect(screen.queryByRole('button', { name: 'Run AI Review' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Supervisor review' }));
-    expect(screen.getByRole('checkbox', { name: 'Include the AI draft in PDF or HTML' })).toBeChecked();
-
-    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
-    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), 'control-one-alert-alert-1-forensic-report.html'));
-    const blob = vi.mocked(saveBlob).mock.lastCall![0];
-    const html = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsText(blob);
-    });
-    expect(html).toContain('Observed an authentication failure [E1].');
-    expect(html).toContain('One Gemini finding was withheld');
-    expect(html).toContain('AI evidence citations: <a href="#E1">E1</a>');
-  });
-
-  it('keeps AI review available to operators without supervisor actions', async () => {
+  it.each([['admin'], ['operator']])('omits AI review and HTML export for %s', async (role) => {
+    mocks.currentRoles = [role];
     const user = userEvent.setup();
     renderAlerts();
     await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
-    expect(screen.getByRole('button', { name: 'Engineer view' })).toHaveAttribute('aria-pressed', 'true');
-    await user.click(screen.getByRole('button', { name: 'AI review' }));
-    expect(screen.getByRole('button', { name: 'Run AI Review' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Approve & close' })).not.toBeInTheDocument();
-  });
-
-  it('downloads a fresh forensic report with inert evidence and newest-first evidence', async () => {
-    const current: Alert = {
-      ...alertRow,
-      source: 'ip_behavior',
-      summary: 'The detector observed a known malicious source.',
-      context: {
-        confidence: 100, src_ip: '10.254.14.101', reasons: ['Threat intelligence match'],
-        analyst_notes: [{ note: 'Verify against gateway logs' }],
-        evidence_refs: [{ timestamp: '2026-06-07T23:59:00Z', type: 'web.request', request_id: 'test-request' }],
-        contributing_events: [
-          { timestamp: '2026-06-08T00:00:20Z', message: '<script>attack()</script>' },
-          { timestamp: '2026-06-08T00:02:20Z', message: 'Newer event' },
-          { message: 'Undated event' },
-        ],
-      },
-      disposition: { value: 'true_positive', reason: 'Analyst reviewed source records' },
-    };
-    mocks.getAlert.mockResolvedValueOnce(current);
-    const user = userEvent.setup();
-    renderAlerts();
-    await user.click(await screen.findByRole('button', { name: /review alert critical ssh burst/i }));
-    await user.click(screen.getByRole('button', { name: 'Export forensic report' }));
-    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), 'control-one-alert-alert-1-forensic-report.html'));
-    expect(mocks.getAlert).toHaveBeenCalledWith('alert-1');
-    const blob = vi.mocked(saveBlob).mock.lastCall![0];
-    const html = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsText(blob);
-    });
-    const report = new DOMParser().parseFromString(html, 'text/html');
-    expect(report.querySelector('script')).toBeNull();
-    expect(Array.from(report.querySelectorAll('h2'), (heading) => heading.textContent)).toEqual([
-      'Alert Overview and Detection', 'Investigation Summary', 'Evidence Collection and Coverage',
-      'Event Timeline', 'Correlation and Threat Analysis', 'AI Review and Analyst Findings',
-      'Impact, Response, and Next Steps', 'Final Disposition and Export Record',
-    ]);
-    expect(report.body.textContent).not.toContain('Unavailable');
-    expect(report.body.textContent).toContain('AI review: Not run.');
-
-    expect(report.body.textContent).toContain('<script>attack()</script>');
-    for (const text of ['100%', '10.254.14.101', 'Threat intelligence match', 'test-request', 'Bank Tenant', 'Analyst reviewed source records', 'Verify against gateway logs']) {
-      expect(report.body.textContent).toContain(text);
-    }
-    expect(report.querySelector('ol')?.textContent).toMatch(/Contributing event 2.*Contributing event 1.*Alert opened.*Evidence reference 1/);
-    expect(Array.from(report.querySelectorAll('h3[id^="E"]'), (heading) => heading.id)).toEqual(['E2', 'E1', 'E3']);
-    expect(report.querySelector('a[href="#E2"]')?.textContent).toBe('Contributing event 2');
-    expect(report.querySelector('#E2 + dl')?.textContent).toContain('Newer event');
-    expect(JSON.parse(report.querySelector('pre')!.textContent!)).toEqual(current);
+    expect(screen.queryByRole('button', { name: /AI review/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'AI review summary' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'HTML' })).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Export format' })).toHaveValue('pdf');
+    for (const name of ['PDF', 'CSV', 'JSON']) expect(screen.getByRole('option', { name })).toBeInTheDocument();
+    if (role === 'admin') expect(screen.getByRole('button', { name: 'Supervisor review' })).toBeInTheDocument();
+    else expect(screen.getByText('Contributing events (1)')).toBeInTheDocument();
+    expect(mocks.apiClient.generateAlertAIReview).not.toHaveBeenCalled();
   });
 
   it.each([
