@@ -194,6 +194,23 @@ func main() {
 		"hostname": sysInfo.Hostname,
 	})
 
+	// Start configured local log collectors before network-dependent wizard
+	// and connector discovery steps, so an enrolled agent can collect offline.
+	durabilityDir := filepath.Dir(cfg.StateFile)
+	telemetrySvc := telemetry.New(client, log, hooksService)
+	eventStream := eventstream.NewStream(8192)
+	telemetrySvc.WithEventStream(eventStream)
+	telemetrySvc.WithDurability(telemetry.DurabilityOptions{
+		LogSpoolDir: filepath.Join(durabilityDir, "log-spool"), LogSpoolMaxBytes: 256 << 20,
+		LogCursorDir: filepath.Join(durabilityDir, "log-cursors"),
+	})
+	if len(cfg.TelemetryPrefs.Triggers) > 0 {
+		telemetrySvc.LoadTriggers(cfg.TelemetryPrefs.Triggers)
+	}
+	if cfg.TelemetryPrefs.CollectLogs {
+		telemetrySvc.StartLogCollection(ctx, state.NodeID, cfg.TelemetryPrefs.LogSources)
+	}
+
 	wiz := wizard.NewRunner(log, cfg, client, state.NodeID, hooksService)
 	if err := wiz.Run(ctx); err != nil {
 		emitHook(ctx, hooksService, log, "wizard.run.failed", state.NodeID, map[string]any{"error": err.Error()})
@@ -231,18 +248,11 @@ func main() {
 		})
 	}
 
-	telemetrySvc := telemetry.New(client, log, hooksService)
-	if len(cfg.TelemetryPrefs.Triggers) > 0 {
-		telemetrySvc.LoadTriggers(cfg.TelemetryPrefs.Triggers)
-	}
-
 	// ---- Phase 2/2.5/2.6/3 collectors ------------------------------------
 	// Buffered eventstream is fed by procmon, netflow, fileaccess, and
 	// dbquery; the batcher gzips + posts to /api/v1/events/ingest. Smart
 	// filters keep cardinality bounded.
-	eventStream := eventstream.NewStream(8192)
 	correlator := eventstream.NewCorrelator(2 * time.Second)
-	durabilityDir := filepath.Dir(cfg.StateFile)
 	batcher := eventstream.NewBatcher(client, eventStream, log, eventstream.BatcherOptions{
 		Stamp:         correlator.Stamp,
 		SpoolDir:      filepath.Join(durabilityDir, "event-spool"),
@@ -399,12 +409,6 @@ func main() {
 	// Telemetry log-spike publish path — wires the spike detector through
 	// the eventstream so log.spike events land in Doris/UI, not just the
 	// local hooks subsystem.
-	telemetrySvc.WithEventStream(eventStream)
-	telemetrySvc.WithDurability(telemetry.DurabilityOptions{
-		LogSpoolDir:      filepath.Join(durabilityDir, "log-spool"),
-		LogSpoolMaxBytes: 256 << 20,
-		LogCursorDir:     filepath.Join(durabilityDir, "log-cursors"),
-	})
 	configureLogDumpSource(telemetrySvc)
 	activeLogSourcesMu := sync.Mutex{}
 	activeLogSources := append([]config.LogSourceConfig(nil), cfg.TelemetryPrefs.LogSources...)
@@ -422,13 +426,15 @@ func main() {
 		activeLogSources = append(activeLogSources, sources...)
 	}
 	if cfg.TelemetryPrefs.CollectLogs {
+		// Begin the locally configured collectors before contacting the control
+		// plane. Connector discovery can block while delivery is unavailable.
 		appendActiveLogSources(fetchApprovedConnectorLogSources(ctx, client, log.Named("connector-discovery"), state.NodeID, snapshotActiveLogSources()))
 		if cfg.TelemetryPrefs.AutoDiscoverLogSources {
 			services := collectServices(log.Named("connector-discovery"))
 			cacheConnectorServices(services)
 			appendActiveLogSources(connectorDiscoveryLogSources(log.Named("connector-discovery"), snapshotActiveLogSources(), services))
 		}
-		telemetrySvc.StartLogCollection(ctx, state.NodeID, snapshotActiveLogSources())
+		telemetrySvc.AddLogSources(ctx, state.NodeID, snapshotActiveLogSources())
 	}
 
 	meshMgr := mesh.New(log, client, mesh.Options{

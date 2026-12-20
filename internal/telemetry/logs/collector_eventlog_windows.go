@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +37,11 @@ func (c *eventLogCollector) Run(ctx context.Context, out chan<- RawLog) error {
 	}
 
 	args := []string{"-NoProfile", "-Command"}
-	script := buildPowerShellScript(channels)
+	cursors, err := ReadWindowsEventCursors(c.cfg.CursorStateFile)
+	if err != nil {
+		return fmt.Errorf("read Windows event checkpoint: %w", err)
+	}
+	script := buildPowerShellScriptWithCursors(channels, cursors)
 	args = append(args, script)
 
 	cmd := exec.CommandContext(ctx, "powershell.exe", args...)
@@ -84,6 +91,14 @@ func (c *eventLogCollector) Run(ctx context.Context, out chan<- RawLog) error {
 			for k, v := range c.cfg.Labels {
 				raw.Labels[k] = v
 			}
+			if evt.EventID > 0 && evt.RecordID > 0 && evt.hasSourceTime {
+				raw.Labels["control_one.windows.event_id"] = strconv.Itoa(evt.EventID)
+				raw.Labels["control_one.windows.record_id"] = strconv.FormatInt(evt.RecordID, 10)
+				raw.Labels["control_one.windows.provider"] = evt.Provider
+				raw.Labels["control_one.windows.channel"] = evt.Channel
+				raw.Labels["control_one.windows.computer"] = evt.Computer
+				raw.Labels["control_one.windows.timestamp"] = evt.Timestamp.UTC().Format(time.RFC3339Nano)
+			}
 			select {
 			case <-ctx.Done():
 				errCh <- ctx.Err()
@@ -107,11 +122,15 @@ func (c *eventLogCollector) Run(ctx context.Context, out chan<- RawLog) error {
 }
 
 func buildPowerShellScript(channels []string) string {
+	return buildPowerShellScriptWithCursors(channels, nil)
+}
+
+func buildPowerShellScriptWithCursors(channels []string, cursors map[string]int64) string {
 	quoted := make([]string, 0, len(channels))
 	for _, ch := range channels {
 		ch = strings.TrimSpace(ch)
 		if ch != "" {
-			quoted = append(quoted, "'"+ch+"'")
+			quoted = append(quoted, "'"+strings.ReplaceAll(ch, "'", "''")+"'")
 		}
 	}
 	if len(quoted) == 0 {
@@ -122,28 +141,37 @@ func buildPowerShellScript(channels []string) string {
 	// Probe each channel before entering the polling loop.  Previously all
 	// Get-WinEvent errors were swallowed, so a service without Security-log
 	// access looked healthy while silently collecting zero events.
-	return "$channels = @(" + strings.Join(quoted, ",") + "); foreach ($channel in $channels) { try { @(Get-WinEvent -LogName $channel -MaxEvents 1 -ErrorAction Stop) | Out-Null } catch { [Console]::Error.WriteLine(('eventlog channel {0} unavailable: {1}' -f $channel, $_.Exception.Message)); exit 1 } }; $seen = @{}; while ($true) {" +
-		"foreach ($channel in $channels) {" +
-		"try { $events = @(Get-WinEvent -LogName $channel -MaxEvents 25 -ErrorAction Stop); foreach ($evt in ($events | Sort-Object RecordId)) { $key = ($channel + ':' + $evt.RecordId); if ($seen.ContainsKey($key)) { continue }; $seen[$key] = $true; $data = @{ 'Timestamp' = $evt.TimeCreated.ToUniversalTime().ToString('o'); 'Provider' = $evt.ProviderName; 'Channel' = $evt.LogName; 'Message' = $evt.FormatDescription(); 'Level' = $evt.LevelDisplayName; 'EventID' = $evt.Id; 'RecordId' = [int64]$evt.RecordId; 'Computer' = $evt.MachineName; 'Keywords' = $evt.KeywordsDisplayNames; 'Task' = $evt.TaskDisplayName }; [Console]::Out.WriteLine(($data | ConvertTo-Json -Compress)) } } catch {} }" +
-		"; Start-Sleep -Seconds 5 }"
+	var saved []string
+	for channel, id := range cursors {
+		if id > 0 {
+			saved = append(saved, "'"+strings.ReplaceAll(channel, "'", "''")+"'="+strconv.FormatInt(id, 10))
+		}
+	}
+	sort.Strings(saved)
+	return "$channels = @(" + strings.Join(quoted, ",") + "); $saved = @{" + strings.Join(saved, ";") + "}; $cursor = @{}; foreach ($channel in $channels) { try { $initial = @(Get-WinEvent -LogName $channel -MaxEvents 25 -ErrorAction Stop | Sort-Object RecordId); if ($saved.ContainsKey($channel)) { if ($initial.Count -gt 0 -and [int64]$initial[-1].RecordId -lt [int64]$saved[$channel]) { throw 'event log record IDs reset; checkpoint requires review' }; $cursor[$channel] = [int64]$saved[$channel] } else { $cursor[$channel] = if ($initial.Count -gt 0) { [int64]$initial[0].RecordId - 1 } else { 0 } } } catch { [Console]::Error.WriteLine(('eventlog channel {0} unavailable: {1}' -f $channel, $_.Exception.Message)); exit 1 } }; while ($true) {" +
+		"$backlog = $false; foreach ($channel in $channels) {" +
+		"try { $xpath = '*[System[EventRecordID > ' + $cursor[$channel] + ']]'; $events = @(Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest -MaxEvents 500 -ErrorAction Stop); if ($events.Count -eq 500) { $backlog = $true }; foreach ($evt in $events) { $data = @{ 'Timestamp' = $evt.TimeCreated.ToUniversalTime().ToString('o'); 'Provider' = $evt.ProviderName; 'Channel' = $evt.LogName; 'Message' = $evt.FormatDescription(); 'Level' = $evt.LevelDisplayName; 'EventID' = $evt.Id; 'RecordId' = [int64]$evt.RecordId; 'Computer' = $evt.MachineName; 'Keywords' = $evt.KeywordsDisplayNames; 'Task' = $evt.TaskDisplayName }; [Console]::Out.WriteLine(($data | ConvertTo-Json -Compress)); $cursor[$channel] = [int64]$evt.RecordId } } catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { [Console]::Error.WriteLine(('eventlog channel {0} polling failed: {1}' -f $channel, $_.Exception.Message)) } } }" +
+		"; if (-not $backlog) { Start-Sleep -Seconds 5 } }"
 }
 
 type eventRecord struct {
-	Timestamp time.Time
-	Provider  string
-	Channel   string
-	Message   string
-	Level     string
-	EventID   int
-	RecordID  int64
-	Computer  string
-	Keywords  any
-	Task      any
+	hasSourceTime bool
+	Timestamp     time.Time
+	Provider      string
+	Channel       string
+	Message       string
+	Level         string
+	EventID       int
+	RecordID      int64
+	Computer      string
+	Keywords      any
+	Task          any
 }
 
 func parseEventLogJSON(line string) eventRecord {
 	var evt eventRecord
 	_ = json.Unmarshal([]byte(line), &evt)
+	evt.hasSourceTime = !evt.Timestamp.IsZero()
 	if evt.Timestamp.IsZero() {
 		evt.Timestamp = time.Now().UTC()
 	}

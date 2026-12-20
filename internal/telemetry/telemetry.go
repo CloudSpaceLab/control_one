@@ -82,9 +82,10 @@ func (s *Service) WithDurability(opts DurabilityOptions) {
 		return
 	}
 	spool, err := durablespool.New(durablespool.Options{
-		Dir:      opts.LogSpoolDir,
-		Prefix:   "logs",
-		MaxBytes: opts.LogSpoolMaxBytes,
+		Dir:            opts.LogSpoolDir,
+		Prefix:         "logs",
+		MaxBytes:       opts.LogSpoolMaxBytes,
+		RejectWhenFull: true,
 	})
 	if err != nil {
 		s.log.Warn("log spool disabled", zap.String("dir", opts.LogSpoolDir), zap.Error(err))
@@ -250,7 +251,7 @@ func (s *Service) AddLogSources(ctx context.Context, nodeID string, sources []co
 		if src.Disabled || !config.LogCollectModeStartsCollector(src.CollectMode) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(src.Type), "file") && strings.TrimSpace(src.CursorStateFile) == "" {
+		if (strings.EqualFold(strings.TrimSpace(src.Type), "file") || strings.EqualFold(strings.TrimSpace(src.Type), "eventlog")) && strings.TrimSpace(src.CursorStateFile) == "" {
 			src.CursorStateFile = s.defaultLogCursorFile(src)
 		}
 		key := logSourceRuntimeKey(src)
@@ -415,6 +416,7 @@ func (s *Service) sleepWithBackoff(ctx context.Context, d time.Duration) {
 func (s *Service) consumeLogs(ctx context.Context, nodeID string, source config.LogSourceConfig, formatter logs.Formatter, rawCh <-chan logs.RawLog) {
 	batch := make([]logs.StructuredLog, 0, source.BatchSize)
 	maxRetained := maxRetainedLogBatch(source.BatchSize)
+	isWindowsEvent := strings.EqualFold(strings.TrimSpace(source.Type), "eventlog")
 	flushInterval := source.FlushInterval
 	if flushInterval <= 0 {
 		flushInterval = time.Second * 5
@@ -430,6 +432,11 @@ func (s *Service) consumeLogs(ctx context.Context, nodeID string, source config.
 			return
 		}
 		persisted, err := s.sendLogBatch(ctx, nodeID, source, batch)
+		if (persisted || err == nil) && isWindowsEvent {
+			if checkpointErr := logs.CommitWindowsEventCursors(source.CursorStateFile, batch); checkpointErr != nil {
+				s.log.Warn("Windows event checkpoint failed; records may replay", zap.Error(checkpointErr))
+			}
+		}
 		if err != nil {
 			s.log.Warn("log batch send failed", zap.String("program", source.Program), zap.Int("count", len(batch)), zap.Error(err))
 			s.publishHook(ctx, "telemetry.logs.failed", nodeID, map[string]any{
@@ -462,11 +469,17 @@ func (s *Service) consumeLogs(ctx context.Context, nodeID string, source config.
 	}
 
 	for {
+		input := rawCh
+		if isWindowsEvent && len(batch) >= maxRetained {
+			// Leave unread records in Windows/the collector pipeline until delivery
+			// or durable spooling resumes; do not discard the oldest retry batch.
+			input = nil
+		}
 		select {
 		case <-ctx.Done():
 			flush("context_cancelled")
 			return
-		case raw, ok := <-rawCh:
+		case raw, ok := <-input:
 			if !ok {
 				flush("collector_closed")
 				return
@@ -483,7 +496,11 @@ func (s *Service) consumeLogs(ctx context.Context, nodeID string, source config.
 			entry = applyLogCollectMode(entry, source)
 			s.evaluateTriggers(ctx, nodeID, entry)
 			batch = append(batch, entry)
-			if dropped := trimLogRetryBacklog(&batch, maxRetained); dropped > 0 {
+			dropped := 0
+			if !isWindowsEvent {
+				dropped = trimLogRetryBacklog(&batch, maxRetained)
+			}
+			if dropped > 0 {
 				s.publishHook(ctx, "telemetry.logs.dropped", nodeID, map[string]any{
 					"program": source.Program,
 					"count":   dropped,
@@ -568,6 +585,8 @@ func (s *Service) sendLogBatch(ctx context.Context, nodeID string, source config
 		_, appendErr := s.logSpool.AppendJSON(payload)
 		s.logSpoolMu.Unlock()
 		if appendErr != nil {
+			// A full spool must be drained before a later retry can append.
+			_ = s.drainLogSpool(ctx)
 			return false, fmt.Errorf("persist log batch: %w", appendErr)
 		}
 		if err := s.drainLogSpool(ctx); err != nil {

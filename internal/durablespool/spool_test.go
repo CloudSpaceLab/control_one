@@ -6,6 +6,28 @@ import (
 	"testing"
 )
 
+func TestSpoolRejectsFullWithoutDeletingRetainedRecords(t *testing.T) {
+	s, err := New(Options{Dir: t.TempDir(), Prefix: "logs", MaxBytes: 20, RejectWhenFull: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := s.AppendBytes([]byte("first-record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendBytes([]byte("second-record")); err == nil {
+		t.Fatal("expected full spool error")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "first-record" {
+		t.Fatalf("existing record lost: %q %v", data, err)
+	}
+	stats, err := s.Stats()
+	if err != nil || stats.DroppedRecords != 0 || stats.Records != 1 {
+		t.Fatalf("unexpected stats: %+v %v", stats, err)
+	}
+}
+
 func TestQuarantinePreservesPayloadAndBoundsStorage(t *testing.T) {
 	s, err := New(Options{Dir: t.TempDir(), Prefix: "event", MaxBytes: 4096})
 	if err != nil {

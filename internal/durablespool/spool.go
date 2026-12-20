@@ -21,21 +21,23 @@ const (
 var spoolSeq uint64
 
 type Options struct {
-	Dir      string
-	Prefix   string
-	MaxBytes int64
-	FileMode os.FileMode
-	DirMode  os.FileMode
+	Dir            string
+	Prefix         string
+	MaxBytes       int64
+	FileMode       os.FileMode
+	DirMode        os.FileMode
+	RejectWhenFull bool
 }
 
 type Spool struct {
-	dir          string
-	prefix       string
-	maxBytes     int64
-	fileMode     os.FileMode
-	dirMode      os.FileMode
-	dropped      uint64
-	quarantineMu sync.Mutex
+	dir            string
+	prefix         string
+	maxBytes       int64
+	fileMode       os.FileMode
+	dirMode        os.FileMode
+	dropped        uint64
+	quarantineMu   sync.Mutex
+	rejectWhenFull bool
 }
 
 type Record struct {
@@ -76,7 +78,7 @@ func New(opts Options) (*Spool, error) {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, fmt.Errorf("create spool dir: %w", err)
 	}
-	return &Spool{dir: dir, prefix: prefix, maxBytes: maxBytes, fileMode: fileMode, dirMode: dirMode}, nil
+	return &Spool{dir: dir, prefix: prefix, maxBytes: maxBytes, fileMode: fileMode, dirMode: dirMode, rejectWhenFull: opts.RejectWhenFull}, nil
 }
 
 func (s *Spool) AppendJSON(value any) (string, error) {
@@ -127,6 +129,10 @@ func (s *Spool) AppendBytes(data []byte) (string, error) {
 		return "", err
 	}
 	if err := tmp.Chmod(s.fileMode); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return "", err
 	}
@@ -316,6 +322,9 @@ func (s *Spool) enforceBudget(incoming int64) (int, error) {
 	var total int64
 	for _, record := range records {
 		total += record.Size
+	}
+	if s.rejectWhenFull && total+incoming > s.maxBytes {
+		return 0, fmt.Errorf("spool capacity exceeded: %d + %d > %d bytes", total, incoming, s.maxBytes)
 	}
 	dropped := 0
 	for len(records) > 0 && total+incoming > s.maxBytes {
