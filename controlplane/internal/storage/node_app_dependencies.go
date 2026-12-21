@@ -55,7 +55,9 @@ func (s *Store) ReplaceNodeAppDependencies(ctx context.Context, nodeID, tenantID
 	if _, err := tx.ExecContext(ctx, `DELETE FROM node_app_dependencies WHERE node_id = $1`, nodeID); err != nil {
 		return fmt.Errorf("delete node app dependencies: %w", err)
 	}
-	if _,err:=tx.ExecContext(ctx,`UPDATE nodes SET inventory_revision=inventory_revision+1 WHERE id=$1`,nodeID);err!=nil{return err}
+	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET inventory_revision=inventory_revision+1 WHERE id=$1`, nodeID); err != nil {
+		return err
+	}
 	if len(deps) > 0 {
 		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO node_app_dependencies (

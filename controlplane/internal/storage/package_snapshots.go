@@ -49,7 +49,9 @@ func (s *Store) ReplaceNativePackageSnapshot(ctx context.Context, nodeID uuid.UU
 	if previous.Scope != "" && previous.Scope != snapshot.Scope {
 		return errors.New("native collector scope changed; explicit recovery required")
 	}
-	if _,err=tx.ExecContext(ctx,`UPDATE nodes SET inventory_revision=inventory_revision+1 WHERE id=$1`,nodeID);err!=nil{return err}
+	if _, err = tx.ExecContext(ctx, `UPDATE nodes SET inventory_revision=inventory_revision+1 WHERE id=$1`, nodeID); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM node_packages WHERE node_id=$1`, nodeID); err != nil {
 		return err
 	}
@@ -86,7 +88,11 @@ func (s *Store) GetNativePackageSnapshot(ctx context.Context, nodeID uuid.UUID) 
 	return &snapshot, nil
 }
 
-func(s *Store)GetNodeInventoryRevision(ctx context.Context,nodeID uuid.UUID)(int64,error){var revision int64;err:=s.db.QueryRowContext(ctx,`SELECT inventory_revision FROM nodes WHERE id=$1`,nodeID).Scan(&revision);return revision,err}
+func (s *Store) GetNodeInventoryRevision(ctx context.Context, nodeID uuid.UUID) (int64, error) {
+	var revision int64
+	err := s.db.QueryRowContext(ctx, `SELECT inventory_revision FROM nodes WHERE id=$1`, nodeID).Scan(&revision)
+	return revision, err
+}
 
 func (s *Store) InvalidateNativePackageSnapshot(ctx context.Context, nodeID uuid.UUID, observed time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)

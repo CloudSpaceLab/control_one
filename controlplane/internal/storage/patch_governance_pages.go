@@ -195,7 +195,7 @@ func (s *Store) WritePatchReviewExport(ctx context.Context, tenant uuid.UUID, w 
 		{"automation_runs", `SELECT row_to_json(r) FROM patch_automation_runs r WHERE tenant_id=$1 ORDER BY created_at,id`, []any{tenant}},
 		{"organization_policy", `SELECT row_to_json(p) FROM patch_organization_policy p WHERE tenant_id=$1`, []any{tenant}},
 		{"organization_history", `SELECT row_to_json(h) FROM patch_organization_history h WHERE tenant_id=$1 ORDER BY revision`, []any{tenant}},
-		{"organization_approval_bindings",`SELECT row_to_json(b) FROM patch_organization_approval_bindings b WHERE tenant_id=$1 ORDER BY created_at,approval_id`,[]any{tenant}},
+		{"organization_approval_bindings", `SELECT row_to_json(b) FROM patch_organization_approval_bindings b WHERE tenant_id=$1 ORDER BY created_at,approval_id`, []any{tenant}},
 	}
 	for _, section := range sections {
 		if _, err = io.WriteString(w, `,"`+section.name+`":[`); err != nil {
