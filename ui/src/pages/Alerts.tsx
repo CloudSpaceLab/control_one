@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Bell, ExternalLink, ListChecks, Plus, RefreshCw, Search, Shield, ShieldCheck, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Bell, Download, ExternalLink, ListChecks, Plus, RefreshCw, Search, Shield, ShieldCheck, Trash2 } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -29,13 +29,17 @@ import {
   type StateTone,
 } from '../components/kit';
 import { useApiClient } from '../hooks/useApiClient';
+import { RelatedWindowsActivity } from '../components/investigate/RelatedWindowsActivity';
+import { RelatedLinuxActivity } from '../components/investigate/RelatedLinuxActivity';
 import { useEventStream } from '../hooks/useEventStream';
 import { useTenant } from '../providers/TenantProvider';
 import { useAuth } from '../providers/AuthProvider';
 import { classifyValue } from '../lib/entity';
 import { formatBytes } from '../lib/format';
+import { buildAlertForensicExport, type AlertForensicFormat } from '../lib/alertForensicReport';
+import { saveBlob } from '../lib/download';
 import { CORRELATION_RULE_TEMPLATES, correlationRuleTemplate } from '../lib/correlationTemplates';
-import type { Alert, AlertDispositionValue, CorrelationCondition, CorrelationRule, SOCCase, UpdateAlertDispositionPayload } from '../lib/api';
+import type { Alert, AlertDispositionValue, CorrelationCondition, CorrelationRule, Node, SOCCase, UpdateAlertDispositionPayload } from '../lib/api';
 import type { ColumnDef, SortingState } from '@tanstack/react-table';
 
 type PageTab = 'alerts' | 'rules';
@@ -370,7 +374,7 @@ export function Alerts(): JSX.Element {
   const [untilDate, setUntilDate] = useState('');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [sorting, setSorting] = useState<SortingState>([{ id: 'opened_at', desc: true }]);
+  const [sorting, setSorting] = useState<SortingState>([{ id: 'last_seen_at', desc: true }]);
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
   const [criticalTotal, setCriticalTotal] = useState(0);
@@ -500,7 +504,7 @@ export function Alerts(): JSX.Element {
   }, [alerts, bulkWorking, client, refresh, selectedAlertIds]);
 
   const bulkResolveFalsePositive = useCallback(async () => {
-    const targets = alerts.filter((alert) => selectedAlertIds.has(alert.id));
+    const targets = alerts.filter((alert) => selectedAlertIds.has(alert.id) && alert.state !== 'resolved');
     const reason = bulkReason.trim();
     if (targets.length === 0 || !reason || bulkWorking) return;
     setBulkWorking(true);
@@ -514,7 +518,7 @@ export function Alerts(): JSX.Element {
       setBulkReason('');
       await refresh();
     } catch (err) {
-      setAlertActionError(errorMessage(err, 'Bulk resolution failed.'));
+      setAlertActionError(errorMessage(err, 'Bulk disposition failed.'));
     } finally {
       setBulkWorking(false);
     }
@@ -535,12 +539,16 @@ export function Alerts(): JSX.Element {
     }
   };
 
-  const reviewAlert = async (id: string, action: 'approve_close' | 'reopen') => {
+  const reviewAlert = async (id: string, action: 'approve_close' | 'reopen', dispositionUpdatedAt?: string) => {
     setResolvingAlert(true);
     setResolveError(null);
     setAlertActionError(null);
     try {
-      await client.reviewAlert(id, action);
+      if (action === 'approve_close') {
+        await client.reviewAlert(id, action, dispositionUpdatedAt);
+      } else {
+        await client.reviewAlert(id, action);
+      }
       setResolveTargetId(null);
       await refresh();
     } catch (err) {
@@ -853,6 +861,19 @@ export function Alerts(): JSX.Element {
       },
     },
     {
+      id: 'last_seen_at',
+      accessorFn: (alert) => {
+        const value = contextString(alert.context ?? {}, 'last_seen_at');
+        return value && Number.isFinite(Date.parse(value)) ? value : alert.opened_at;
+      },
+      header: 'Last seen',
+      cell: ({ getValue }) => (
+        <span className="font-mono text-xs tabular-nums text-text-secondary" title={formatAlertContextTime(getValue() as string)}>
+          {timeAgo(getValue() as string)}
+        </span>
+      ),
+    },
+    {
       accessorKey: 'opened_at',
       header: 'Opened',
       cell: ({ getValue }) => (
@@ -871,6 +892,8 @@ export function Alerts(): JSX.Element {
           <div className="flex flex-col items-start gap-1">
             <StatusTag tone={stateTone(s)}>{s}</StatusTag>
             {disposition ? <StatusTag tone={disposition.tone}>{disposition.value}</StatusTag> : null}
+            {s !== 'resolved' && row.original.disposition?.reason?.trim() && !row.original.context?.supervisor_review ? <StatusTag tone="warning">Pending supervisor approval</StatusTag> : null}
+            {s !== 'resolved' && row.original.context?.supervisor_review ? <StatusTag tone="healthy">Supervisor approved</StatusTag> : null}
           </div>
         );
       },
@@ -1191,15 +1214,15 @@ export function Alerts(): JSX.Element {
                 <Input
                   value={bulkReason}
                   onChange={(event) => setBulkReason(event.target.value)}
-                  placeholder="Reason for false-positive resolution"
-                  aria-label="Bulk resolution reason"
+                  placeholder="Evidence reason for false-positive disposition"
+                  aria-label="Bulk disposition reason"
                   className="min-w-[18rem] flex-1"
                 />
                 <Button type="button" variant="secondary" size="sm" disabled={bulkWorking || !alerts.some((alert) => selectedAlertIds.has(alert.id) && alert.state === 'open')} onClick={() => void bulkAck()}>
                   Ack selected
                 </Button>
                 <Button type="button" variant="outline" size="sm" disabled={bulkWorking || !bulkReason.trim()} onClick={() => void bulkResolveFalsePositive()}>
-                  Resolve selected as false positive
+                  Submit selected as false positive
                 </Button>
               </div>
             ) : null}
@@ -1642,14 +1665,15 @@ export function Alerts(): JSX.Element {
         ) : null}
       </ConfirmModal>
 
-<ResolveAlertModal
+      <ResolveAlertModal
+        key={resolveTargetId}
         alert={resolveTarget}
         open={resolveTargetId !== null && resolveTarget !== null}
         resolving={resolvingAlert}
         error={resolveError}
         onConfirm={(payload) => { if (resolveTarget) void resolve(resolveTarget.id, payload); }}
         canReview={canReviewAlerts}
-        onReview={(action) => { if (resolveTarget) void reviewAlert(resolveTarget.id, action); }}
+        onReview={(action) => { if (resolveTarget) void reviewAlert(resolveTarget.id, action, resolveTarget.disposition?.updated_at); }}
         onCancel={() => {
           setResolveTargetId(null);
           setResolveError(null);
@@ -1908,6 +1932,68 @@ function criticalPlaybook(category: string, alert: Alert): {
   }
 }
 
+
+function AlertForensicExport({ alert, linkedCase }: {
+  alert: Alert;
+  linkedCase?: SOCCase | null;
+}) {
+  const client = useApiClient();
+  const { tenants } = useTenant();
+  const [format, setFormat] = useState<AlertForensicFormat>('pdf');
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState('');
+  const exportReport = async () => {
+    setExporting(true);
+    setError('');
+    try {
+      const current = await client.getAlert(alert.id);
+      if (current.id !== alert.id || current.tenant_id !== alert.tenant_id) {
+        throw new Error('The server returned a different alert. Reopen the alert and try again.');
+      }
+      const tenantName = tenants.find((tenant) => tenant.id === current.tenant_id)?.name ?? '';
+      const filenameId = current.id.replace(/[^a-zA-Z0-9-]/g, '_');
+      let nodeSummary: Node | undefined;
+      const nodeIDs = alertSystemIDs(current);
+      if (format === 'pdf' && nodeIDs.length === 1 && current.tenant_id) {
+        try {
+          const node = await client.getNode(nodeIDs[0]);
+          if (node.id === nodeIDs[0] && node.tenant_id === current.tenant_id) nodeSummary = node;
+        } catch { /* The PDF labels node details unavailable when they cannot be retrieved. */ }
+      }
+      const report = await buildAlertForensicExport(current, tenantName, new Date(), format, { linkedCase, nodeSummary });
+      saveBlob(report, `control-one-alert-${filenameId}-forensic-report.${format}`);
+    } catch (err) {
+      setError(`Could not export the forensic report. ${errorMessage(err, 'Try again.')}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
+          Export format
+          <select
+            className="h-8 rounded-md border border-border bg-surface px-2 text-sm text-text-primary"
+            value={format}
+            disabled={exporting}
+            onChange={(event) => setFormat(event.target.value as AlertForensicFormat)}
+          >
+            <option value="pdf">PDF</option>
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+          </select>
+        </label>
+        <Button type="button" variant="outline" size="sm" loading={exporting} disabled={exporting} onClick={() => void exportReport()}>
+          <Download aria-hidden="true" /> Export forensic report
+        </Button>
+      </div>
+      {error ? <p role="alert" className="text-sm text-state-critical">{error}</p> : null}
+    </div>
+  );
+}
+
 function ResolveAlertModal({
   alert,
   open,
@@ -1976,6 +2062,7 @@ function ResolveAlertModal({
   const [containmentTaken, setContainmentTaken] = useState(false);
   const [mode, setMode] = useState<'engineer' | 'review'>('engineer');
 
+
   useEffect(() => {
     if (!open) return;
     setMode(canReview ? 'review' : 'engineer');
@@ -1996,8 +2083,9 @@ function ResolveAlertModal({
   const suppressMissing = disposition === 'suppressed' && suppressUntil.trim().length === 0;
   const suppressInvalid = suppressUntil.trim().length > 0 && Number.isNaN(Date.parse(suppressUntil));
   const evidenceMissing = disposition !== 'false_positive' && !containmentTaken && !associatedCase;
-  const confirmDisabled = !alert || reasonMissing || suppressMissing || suppressInvalid || evidenceMissing;
-  const reviewReady = Boolean(alert?.disposition?.value && alert.disposition.reason?.trim());
+  const confirmDisabled = !alert || alert.state === 'resolved' || reasonMissing || suppressMissing || suppressInvalid || evidenceMissing;
+  const reviewApproved = Boolean(alert?.context?.supervisor_review);
+  const reviewReady = Boolean(alert?.state !== 'resolved' && !reviewApproved && alert?.disposition?.value && alert.disposition.reason?.trim());
   const reviewActor = alertAssignedTo || alert?.acked_by || 'Unassigned analyst';
 
   const handleConfirm = () => {
@@ -2016,23 +2104,30 @@ function ResolveAlertModal({
     <Dialog open={open} onOpenChange={(next) => { if (!next && !resolving) onCancel(); }}>
       <DialogContent className="max-h-[85vh] max-w-4xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{mode === 'review' && canReview ? 'Review alert disposition' : 'Resolve alert with evidence'}</DialogTitle>
+          <DialogTitle>{mode === 'review' ? 'Review alert disposition' : 'Resolve alert with evidence'}</DialogTitle>
           <DialogDescription>
-            {mode === 'review' && canReview
-              ? 'Confirm the analyst decision or return the alert for more investigation.'
-              : 'Record what happened, what was done, and the evidence for the disposition.'}
+            {mode === 'review'
+              ? 'Review the analyst findings before deciding on the alert.'
+              : 'Record what happened and submit the evidence for supervisor approval.'}
           </DialogDescription>
         </DialogHeader>
 
-        {canReview && alert ? (
-          <div className="inline-flex w-fit rounded-md border border-border-subtle bg-surface p-1" aria-label="Alert workflow mode">
-            <Button type="button" size="sm" variant={mode === 'review' ? 'primary' : 'ghost'} onClick={() => setMode('review')}>Supervisor review</Button>
-            <Button type="button" size="sm" variant={mode === 'engineer' ? 'primary' : 'ghost'} onClick={() => setMode('engineer')}>Engineer view</Button>
+        {alert ? (
+          <AlertForensicExport
+            alert={alert}
+            linkedCase={associatedCase}
+          />
+        ) : null}
+
+        {alert && canReview ? (
+          <div className="inline-flex w-fit rounded-md border border-border-subtle bg-surface p-1" role="group" aria-label="Alert workflow mode">
+            <Button type="button" size="sm" variant={mode === 'review' ? 'primary' : 'ghost'} aria-pressed={mode === 'review'} onClick={() => setMode('review')}>Supervisor review</Button>
+            <Button type="button" size="sm" variant={mode === 'engineer' ? 'primary' : 'ghost'} aria-pressed={mode === 'engineer'} onClick={() => setMode('engineer')}>Engineer view</Button>
           </div>
         ) : null}
 
-        {alert && plan ? mode === 'review' && canReview ? (
-          <div className="space-y-4">
+        {alert && plan ? mode === 'review' ? canReview ? (
+          <section className="space-y-4" aria-label="Supervisor review summary">
             <div className="rounded-lg border border-border-subtle bg-elevated p-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
@@ -2048,11 +2143,13 @@ function ResolveAlertModal({
             </div>
 
             <div className="rounded-lg border border-border-subtle bg-surface p-4">
-              <p className="text-xs uppercase tracking-wide text-text-muted">Evidence</p>
+              <h3 className="text-sm font-semibold text-foreground">Analyst evidence and disposition</h3>
               {alert.disposition ? (
                 <>
                   <div className="mt-2">
                     <StatusTag tone={dispositionTone(alert.disposition.value)}>{dispositionLabel(alert.disposition.value)}</StatusTag>
+                    {reviewReady ? <StatusTag tone="warning">Pending supervisor approval</StatusTag> : null}
+                    {reviewApproved ? <StatusTag tone="healthy">Supervisor approved</StatusTag> : null}
                   </div>
                   <p className="mt-3 whitespace-pre-wrap text-sm text-text-secondary">
                     {alert.disposition.reason || 'No evidence recorded.'}
@@ -2072,19 +2169,20 @@ function ResolveAlertModal({
               </Button>
             ) : null}
 
+
             <div className="grid gap-2 sm:grid-cols-2">
               <Button type="button" variant="primary" loading={resolving} disabled={!reviewReady || resolving} onClick={() => onReview('approve_close')}>
-                Approve & close
+                {alert.disposition?.value === 'true_positive' ? 'Approve & keep active' : 'Approve & close'}
               </Button>
               <Button type="button" variant="outline" disabled={alert.state !== 'resolved' || resolving} onClick={() => onReview('reopen')}>
                 Reopen
               </Button>
             </div>
-            {!reviewReady ? (
+            {!reviewReady && !reviewApproved && alert.state !== 'resolved' ? (
               <p className="text-xs text-state-warning">Disposition and evidence are required before approval.</p>
             ) : null}
-          </div>
-        ) : (
+          </section>
+        ) : null : (
           <div className="grid gap-4 lg:grid-cols-[1fr_18rem]">
             <div className="space-y-3">
               <div className="rounded-lg border border-border-subtle bg-elevated p-3">
@@ -2111,6 +2209,8 @@ function ResolveAlertModal({
               </div>
 
               <ContributingEvents alert={alert} />
+              <RelatedWindowsActivity alert={alert} />
+              <RelatedLinuxActivity alert={alert} />
 
               <div className="grid gap-2 sm:grid-cols-2">
                 {plan.actions.map((action) => (

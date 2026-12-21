@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Download, FileText, RefreshCw } from 'lucide-react';
 import { Button } from '../components/ui/button';
@@ -66,10 +66,12 @@ function actionTone(action: string): StateTone {
 }
 
 function exportToCSV(logs: AuditLog[], filename: string): void {
-  const headers = ['Timestamp', 'Actor Type', 'Action', 'Resource Type', 'Resource ID', 'Tenant ID', 'Metadata'];
+  const headers = ['Event ID', 'Timestamp', 'Actor Type', 'Actor ID', 'Action', 'Resource Type', 'Resource ID', 'Tenant ID', 'Metadata'];
   const rows = logs.map((log) => [
+    log.id,
     log.created_at,
     log.actor_type,
+    log.actor_id || '',
     log.action,
     log.resource_type,
     log.resource_id || '',
@@ -91,8 +93,9 @@ export function Audit(): JSX.Element {
   const [tab, setTab] = useState<AuditTab>(() => auditTabFromParams(params));
   const [selectedTenant, setSelectedTenant] = useState<string | undefined>();
   const [actorTypeFilter, setActorTypeFilter] = useState('');
-  const [actionFilter, setActionFilter] = useState('');
+  const [actionFilter, setActionFilter] = useState(() => params.get('action') === 'identity.execution_authority.check' ? 'identity.execution_authority.check' : '');
   const [resourceTypeFilter, setResourceTypeFilter] = useState('');
+  const [auditScope, setAuditScope] = useState<'tenant' | 'global_identity'>(() => params.get('scope') === 'global_identity' ? 'global_identity' : 'tenant');
   const [search, setSearch] = useState(() => params.get('q') ?? '');
   const [limit] = useState(100);
   const [offset, setOffset] = useState(0);
@@ -100,8 +103,9 @@ export function Audit(): JSX.Element {
   const { currentTenantId } = useTenant();
   const { data: tenants } = useTenants();
   const auditTenantId = selectedTenant ?? currentTenantId ?? undefined;
-  const { data: logs, loading, error, pagination, reload } = useAuditLogs({
-    tenant_id: auditTenantId,
+  const { data: logs, loading, error, errorStatus, pagination, reload } = useAuditLogs({
+    scope: auditScope,
+    tenant_id: auditScope === 'global_identity' ? undefined : auditTenantId,
     actor_type: actorTypeFilter || undefined,
     action: actionFilter || undefined,
     resource_type: resourceTypeFilter || undefined,
@@ -127,9 +131,10 @@ export function Audit(): JSX.Element {
 
   const uniqueActions = useMemo(() => {
     const a = new Set<string>();
+    if (actionFilter) a.add(actionFilter);
     logs.forEach((l) => a.add(l.action));
     return Array.from(a).sort();
-  }, [logs]);
+  }, [logs, actionFilter]);
 
   const uniqueResourceTypes = useMemo(() => {
     const t = new Set<string>();
@@ -177,14 +182,14 @@ export function Audit(): JSX.Element {
       header: 'Resource',
       cell: ({ row }) => {
         const id = row.original.resource_id;
-        const det = id ? classifyValue(id) : { type: 'unknown' as const };
+        const det = id && !['user', 'identity'].includes(row.original.resource_type) ? classifyValue(id) : { type: 'unknown' as const };
         return (
           <div className="flex items-center gap-2">
             <span className="font-mono text-xs text-text-secondary">{row.original.resource_type}</span>
             {id && det.type !== 'unknown' ? (
               <EntityChip type={det.type} value={id} />
             ) : id ? (
-              <code className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[0.7rem] text-text-secondary">
+              <code title={id} className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[0.7rem] text-text-secondary">
                 {id.length > 20 ? `${id.slice(0, 20)}...` : id}
               </code>
             ) : null}
@@ -208,6 +213,7 @@ export function Audit(): JSX.Element {
 
   const userCount = logs.filter((l) => l.actor_type === 'user').length;
   const systemCount = logs.filter((l) => l.actor_type === 'system').length;
+  const globalDenied = auditScope === 'global_identity' && errorStatus === 403;
   const auditUnavailable = Boolean(error) && !loading;
   const currentPage = Math.floor(offset / limit) + 1;
   const auditTableEyebrow = auditUnavailable
@@ -286,8 +292,17 @@ export function Audit(): JSX.Element {
           )}
 
           <Panel padding="md" eyebrow="FILTERS" title="Refine">
+            <div className="mb-4 space-y-2">
+              <label className="text-sm" htmlFor="audit-scope">Audit scope</label>
+              <select id="audit-scope" className="block rounded-lg border border-border-subtle bg-surface p-2 text-sm" value={auditScope} onChange={e => {setAuditScope(e.target.value as 'tenant' | 'global_identity'); setOffset(0);setActionFilter('');setResourceTypeFilter('');setSearch('');}}>
+                <option value="tenant">Tenant activity</option>
+                <option value="global_identity">Global identity &amp; roles</option>
+              </select>
+              {auditScope === 'global_identity' && <p className="text-sm text-text-secondary">Current global administrator access required. Includes retained role-source reviews and atomic before/after evidence. Export covers the current filtered page.</p>}
+              {auditScope === 'global_identity' && actionFilter === 'identity.execution_authority.check' && <p role="note" className="text-sm text-text-secondary">Provider decisions are historical snapshots. An allowed snapshot does not prove local authorization, installation or promotion; denied checks prevent using that provider decision. No entries means no retained matching evidence, not that execution is allowed.</p>}
+            </div>
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-              <FilterSelect
+              {auditScope === 'tenant' && <FilterSelect
                 label="Tenant"
                 value={auditTenantId ?? ''}
                 onChange={(v) => { setSelectedTenant(v || undefined); setOffset(0); }}
@@ -295,7 +310,7 @@ export function Audit(): JSX.Element {
                   ...(auditTenantId ? [] : [{ label: 'Select tenant', value: '' }]),
                   ...tenants.map((t) => ({ label: t.name, value: t.id })),
                 ]}
-              />
+              />}
               <FilterSelect
                 label="Actor type"
                 value={actorTypeFilter}
@@ -339,8 +354,8 @@ export function Audit(): JSX.Element {
           {error && (
             <Alert
               variant="critical"
-              title="Audit trail unavailable"
-              actions={
+              title={globalDenied ? "Global audit access restricted" : "Audit trail unavailable"}
+              actions={globalDenied ? undefined :
                 <Button variant="outline" size="sm" onClick={reload} disabled={loading}>
                   Retry
                 </Button>
@@ -366,8 +381,8 @@ export function Audit(): JSX.Element {
                 auditUnavailable ? (
                   <EmptyState
                     icon={<FileText />}
-                    title="Audit trail unavailable"
-                    description="Audit entries could not be loaded for the selected tenant."
+                    title={globalDenied ? "Global audit access restricted" : "Audit trail unavailable"}
+                    description={globalDenied ? "Use an authorized global administrator account. Tenant permissions do not grant global identity access." : "Audit entries could not be loaded for the selected scope."}
                   />
                 ) : (
                   <EmptyState
@@ -446,8 +461,10 @@ function FilterSelect({
   onChange: (v: string) => void;
   options: { label: string; value: string }[];
 }) {
+  const id = useId();
   return (
     <SelectField
+      id={id}
       label={label}
       value={value}
       onChange={(e) => onChange(e.target.value)}

@@ -7,6 +7,8 @@ import { Alert, Panel, SectionHeader, EmptyState, KpiTile, StatusTag, severityTo
 import { Button } from '@/components/ui/button';
 import { DashboardGrid, DashboardGridItem } from '@/components/shell';
 import { LogDumpDialog } from '@/features/log-dumps/LogDumpDialog';
+import { RelatedWindowsActivity } from '@/components/investigate/RelatedWindowsActivity';
+import { RelatedLinuxActivity } from '@/components/investigate/RelatedLinuxActivity';
 import {
   EntityHeader,
   InvestigateTimeline,
@@ -50,6 +52,13 @@ export function EntityDetail(): JSX.Element {
   const ipTimelineSince = useMemo(() => new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(), []);
 
   const safeType = (VALID_TYPES.includes(type as EntityType) ? type : 'ip') as EntityType;
+
+  const relatedAlertQ = useQuery({
+    queryKey: ['entity.alert.context', currentTenantId, id],
+    queryFn: () => client.getAlert(id ?? ''),
+    enabled: safeType === 'alert' && !!id && !!currentTenantId,
+    retry: false,
+  });
 
   const detailQ = useQuery<EntityDetailData>({
     queryKey: ['entity', currentTenantId, safeType, id],
@@ -204,6 +213,16 @@ export function EntityDetail(): JSX.Element {
           void lifecycleQ.refetch();
         }}
       />
+
+      {safeType === 'alert' && relatedAlertQ.data?.tenant_id === currentTenantId && (
+        <>
+          <RelatedWindowsActivity alert={relatedAlertQ.data} />
+          <RelatedLinuxActivity alert={relatedAlertQ.data} />
+        </>
+      )}
+      {safeType === 'alert' && relatedAlertQ.isError && (
+        <p role="alert">Related login activity is unavailable because the alert could not be loaded.</p>
+      )}
 
       {currentTenantId && (
         <div className="flex justify-end">

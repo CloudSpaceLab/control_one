@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/auth"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/config"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/storage"
+	"github.com/CloudSpaceLab/control_one/internal/patchsupport"
 )
 
 // patchTestStore narrows fakeStore so patch tests can reach in-memory rows
@@ -25,8 +27,13 @@ import (
 // state-tracking the rest of the suite doesn't need.
 type patchTestStore struct {
 	*fakeStore
-	deployments map[uuid.UUID]*storage.PatchDeployment
-	states      []storage.NodePatchState
+	deployments  map[uuid.UUID]*storage.PatchDeployment
+	states       []storage.NodePatchState
+	verifiedJobs map[uuid.UUID]bool
+}
+
+func (s *patchTestStore) PatchVerificationAllowsPromotion(_ context.Context, id uuid.UUID) (bool, error) {
+	return s.verifiedJobs[id], nil
 }
 
 func newPatchTestStore(tenantID, nodeID uuid.UUID) *patchTestStore {
@@ -37,6 +44,8 @@ func newPatchTestStore(tenantID, nodeID uuid.UUID) *patchTestStore {
 				ID:        nodeID,
 				TenantID:  tenantID,
 				Hostname:  "patch-host",
+				OS:        sql.NullString{String: "ubuntu 24.04", Valid: true},
+				Labels:    map[string]any{"patch.runtime": patchRuntimeEvidence{Runtime: patchsupport.Runtime{OS: "linux", Manager: "apt"}, ObservedAt: time.Now().UTC()}},
 				State:     storage.NodeStateActive,
 				CreatedAt: time.Now(),
 				UpdatedAt: time.Now(),
@@ -636,6 +645,13 @@ func TestPatchDeploy_CanaryWaveAdvanceAndPackagePolicy(t *testing.T) {
 	}
 
 	store.states[0].Status = "applied"
+	blockedReq := withPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/patch/deployments/"+resp.Deployment.ID.String()+"/advance", nil), patchOperatorPrincipal())
+	blockedRec := httptest.NewRecorder()
+	srv.handlePatchDeploymentSubroute(blockedRec, blockedReq)
+	if blockedRec.Code != http.StatusConflict || len(store.states) != 1 {
+		t.Fatalf("unverified installation advanced wave: %d %s", blockedRec.Code, blockedRec.Body.String())
+	}
+	store.verifiedJobs = map[uuid.UUID]bool{*store.states[0].JobID: true}
 	advanceReq := httptest.NewRequest(http.MethodPost, "/api/v1/patch/deployments/"+resp.Deployment.ID.String()+"/advance", nil)
 	advanceReq = withPrincipal(advanceReq, patchOperatorPrincipal())
 	advanceRec := httptest.NewRecorder()
@@ -664,20 +680,22 @@ func TestPatchSafetyGatesRespectNodeIsolation(t *testing.T) {
 	}
 	srv := newPatchTestServer(store)
 
-	store.nodes[0].Labels = map[string]any{isolationModeLabel: isolationModeAirgapped}
+	runtimeEvidence := store.nodes[0].Labels["patch.runtime"]
+	store.nodes[0].Labels = map[string]any{isolationModeLabel: isolationModeAirgapped, "patch.runtime": runtimeEvidence}
 	if gate := srv.runPatchSafetyGates(context.Background(), tenantID, nodeID, uuid.New(), patchModeDirect, nil, nil); gate.Allowed || !strings.Contains(gate.Reason, "airgapped") {
 		t.Fatalf("expected airgapped direct patch to be blocked, got %#v", gate)
 	}
-	if gate := srv.runPatchSafetyGates(context.Background(), tenantID, nodeID, uuid.New(), patchModeAirgapped, nil, nil); !gate.Allowed {
-		t.Fatalf("expected airgapped patch mode to be allowed, got %#v", gate)
+	if gate := srv.runPatchSafetyGates(context.Background(), tenantID, nodeID, uuid.New(), patchModeAirgapped, nil, nil); gate.Allowed || !strings.Contains(gate.Reason, "offline repository isolation") {
+		t.Fatalf("expected unqualified offline path to remain blocked, got %#v", gate)
 	}
 
-	store.nodes[0].Labels = map[string]any{isolationModeLabel: isolationModeWhitelist}
+	store.nodes[0].Labels = map[string]any{isolationModeLabel: isolationModeWhitelist, "patch.runtime": runtimeEvidence}
 	if gate := srv.runPatchSafetyGates(context.Background(), tenantID, nodeID, uuid.New(), patchModeDirect, nil, nil); gate.Allowed || !strings.Contains(gate.Reason, "whitelist-only") {
 		t.Fatalf("expected whitelist direct patch without allow app to be blocked, got %#v", gate)
 	}
 
 	store.nodes[0].Labels = map[string]any{
+		"patch.runtime":         runtimeEvidence,
 		isolationModeLabel:      isolationModeWhitelist,
 		isolationAllowAppsLabel: []any{"control-one-agent", "patch"},
 	}

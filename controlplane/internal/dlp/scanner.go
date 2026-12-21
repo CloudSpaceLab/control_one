@@ -32,7 +32,7 @@ type ScannerConfig struct {
 }
 
 // NewScanner creates a new DLP column scanner.
-func NewScanner(ctx context.Context, store storage.Store, tenantID string, cfg ScannerConfig) (*Scanner, error) {
+func NewScanner(ctx context.Context, store *storage.Store, tenantID string, cfg ScannerConfig) (*Scanner, error) {
 	if cfg.SampleSize <= 0 {
 		cfg.SampleSize = 100
 	}

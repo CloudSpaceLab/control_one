@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -54,6 +56,7 @@ func newBundleTestServer(t *testing.T, osName, archName, tokenHash, plaintextTok
 		},
 	}
 	cfg := &config.Config{
+		Auth: authWithTokens("admin", "bundle-fixture-admin"),
 		HTTP: config.HTTPConfig{Address: ":0"},
 		Agent: config.AgentConfig{
 			BinaryDir:            dir,
@@ -124,6 +127,56 @@ func TestAgentBundleRejectsMissingToken(t *testing.T) {
 	}
 }
 
+func TestAgentBundleRejectsExhaustedTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		max, used int
+		expired   bool
+		want      int
+	}{
+		{"at limit", 1, 1, false, http.StatusForbidden},
+		{"over limit", 1, 2, false, http.StatusForbidden},
+		{"capacity remains", 2, 1, false, http.StatusOK},
+		{"unlimited", 0, 100, false, http.StatusOK},
+		{"expired", 1, 0, true, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := "cot_bundle_limit_fixture"
+			hash := hashToken(t, token)
+			srv, _ := newBundleTestServer(t, "linux", "amd64", hash, token)
+			store := srv.store.(*fakeStore)
+			record := store.enrollmentTokens[hash]
+			record.MaxNodes = tc.max
+			record.NodesEnrolled = tc.used
+			if tc.expired {
+				record.ExpiresAt = time.Now().Add(-time.Hour)
+			}
+			store.enrollmentTokens[hash] = record
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/agent/bundle?os=linux&arch=amd64&token="+token, nil)
+			req.Header.Set("Authorization", "Bearer bundle-fixture-admin")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status %d, want %d", rec.Code, tc.want)
+			}
+			if tc.want == http.StatusForbidden && !strings.Contains(rec.Body.String(), "node limit") {
+				t.Fatal("missing actionable exhaustion error")
+			}
+		})
+	}
+}
+
+func TestAgentBundleStillRequiresUserAuthentication(t *testing.T) {
+	token := "cot_bundle_auth_fixture"
+	srv, _ := newBundleTestServer(t, "linux", "amd64", hashToken(t, token), token)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/agent/bundle?os=linux&arch=amd64&token="+token, nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("valid enrollment token bypassed user authentication: %d", rec.Code)
+	}
+}
+
 func TestAgentBundleRejectsRevokedToken(t *testing.T) {
 	t.Parallel()
 
@@ -174,11 +227,27 @@ func TestAgentBundleStreamsTarballWithExpectedEntries(t *testing.T) {
 	entries := readBundle(t, rec.Body.Bytes())
 
 	// Must contain: binary, manifest, config, install script, ca.pem, signature.
-	required := []string{"controlone-agent", "manifest.json", "config.yaml", "install-offline.sh", "ca.pem", "controlone-agent.sig"}
+	required := []string{"controlone-agent", "manifest.json", "config.yaml", "install-offline.sh", "ca.pem", "controlone-agent.sig", "signing-public-key.pem"}
 	for _, name := range required {
 		if _, ok := entries[name]; !ok {
 			t.Fatalf("bundle missing entry %q; have %v", name, keysOf(entries))
 		}
+	}
+	pub, _, err := parseEd25519PublicKeyPEM(entries["signing-public-key.pem"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := base64.StdEncoding.DecodeString(string(entries["controlone-agent.sig"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(entries["controlone-agent"])
+	if !ed25519.Verify(pub, digest[:], sig) {
+		t.Fatal("bundled key must verify bundled signature")
+	}
+	altered := sha256.Sum256([]byte("altered-binary"))
+	if ed25519.Verify(pub, altered[:], sig) {
+		t.Fatal("altered binary accepted")
 	}
 
 	// Manifest should validate as JSON and reference the binary's hash.

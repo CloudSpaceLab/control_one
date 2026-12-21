@@ -1,3 +1,8 @@
+import type {TenantRoleChange,TenantRoleResponse} from '@/features/patch-management/tenantRoleTypes';
+import type { ForensicArtifact, InvestigationUpdate, ServerInvestigation } from '@/features/server-forensics/types';
+import type {OrganizationPolicy,OrganizationPolicyRecord,OrganizationPolicyResponse} from '@/features/patch-management/organizationTypes';
+import type {PatchReviewResponse,PatchReviewPolicy,PatchReviewPolicyRecord,PatchPriorityInput,PatchPriorityDecision,PatchFindingTracking} from '@/features/patch-management/reviewTypes';
+import type {PatchOperationsResponse,PatchReviewOperationsPolicy,PatchRetentionPreview} from '@/features/patch-management/operationsTypes';
 // Use the same-origin Vite /api proxy in local development as well as in
 // production.  Direct browser calls to localhost:8443 from a 127.0.0.1:4173
 // page trigger CORS preflights before login and surface as "Failed to fetch".
@@ -143,6 +148,12 @@ export interface NetworkConnectionReceipt {
     capabilities: string[];
     required_privileges: string;
   };
+}
+
+export interface NetworkOnboardingPolicy {
+  allowed_cidrs: string[];
+  source: 'database' | 'server_config';
+  updated_at?: string;
 }
 
 export interface ListNetworkTargetsParams {
@@ -1159,6 +1170,18 @@ export interface CreatePortRulePayload {
   enabled?: boolean;
 }
 
+export interface AlertAIReview {
+  withheld_findings?: number;
+  facts?: string[];
+  evidence_limit?: string;
+  next_check?: string;
+  review: string;
+  citations: string[];
+  retained: number;
+  reviewed: number;
+  model: string;
+}
+
 export interface Alert {
   id: string;
   tenant_id: string;
@@ -1571,6 +1594,21 @@ export interface NodeSummary {
   ip_geo?: NodeIPGeo;
 }
 
+export interface ApprovedOfflineRepository {
+  id: string;
+  name: string;
+  keyring_sha256: string;
+  suite: string;
+  component: string;
+  enabled: boolean;
+}
+
+export interface OfflinePreparationStatus {
+  job_id?: string;
+  status: string;
+  message?: string;
+}
+
 export interface FleetEnrollTarget {
   host: string;
   port?: number;
@@ -1677,12 +1715,25 @@ export interface Profile {
   user?: ProfileUserDetails;
 }
 
+export interface GlobalRoleSourceEvidence {
+	directory_migration_available?: boolean;
+  execution_authority?: {directory_backed?: boolean; authentication_backed: boolean; configured: boolean; binding_present: boolean; detail: string} | null;
+  authentication_migration_available?: boolean;
+  authentication_authorities?: string[];
+  administrator_changes_available?: boolean;
+  revision: string;
+  effective_roles: string[];
+  grants: {assignment_id: string; role: string; source: string; expires_at: string | null}[];
+}
+
 export interface User {
   id: string;
   external_id: string;
   display_name?: string;
   email?: string;
   roles: string[];
+  role_scope?: 'global';
+  role_revision?: string;
   created_at: string;
 }
 
@@ -1701,6 +1752,7 @@ export interface ListUsersParams {
 
 export interface UpdateUserRolesPayload {
   roles: string[];
+  expected_revision: string;
 }
 
 export type JobStatus =
@@ -2033,6 +2085,7 @@ export interface AuditLog {
 }
 
 export interface ListAuditLogsParams {
+  scope?: 'tenant' | 'global_identity';
   tenant_id?: string;
   actor_type?: string;
   action?: string;
@@ -2430,7 +2483,7 @@ export interface Notification {
   recipient_id: string;
   actor_id?: string;
   actor_name?: string;
-  kind: 'case_assigned' | 'case_mentioned';
+  kind: 'case_assigned' | 'case_mentioned' | 'patch_review_escalation';
   case_id: string;
   case_title: string;
   read_at?: string;
@@ -2513,6 +2566,60 @@ export interface NodePackage {
   // Microsoft.*, etc.). The PackagesTab uses this to default-hide OS
   // baseline noise so operators see real application packages.
   is_system?: boolean;
+}
+
+export interface NodeAssessment {
+  id: string;
+  tenant_id: string;
+  node_id: string;
+  started_at: string;
+  completed_at: string;
+  status: 'partial' | 'expired' | 'unavailable' | 'unknown';
+  current_status: 'partial' | 'expired' | 'unavailable' | 'unknown';
+  current_reasons: string[];
+  inventory_generation: string;
+  evidence: {
+    coverage: string;
+    inventory_completeness: string;
+    inventory_last_full_sync?: string;
+    package_count: number;
+    match_count: number;
+    feed_generation: string;
+    feeds: Array<{ name: string; sha256: string; bundle_id: string; sequence: number; expires_at?: string }>;
+    reasons: string[];
+    exclusions: Record<string, number>;
+    version_schemes: Record<string, number>;
+    findings_updated: boolean;
+	removed_findings?: number;
+	native_snapshot?: { scope: string; complete: boolean; observed_at: string; sha256: string; count: number };
+  };
+}
+
+export interface PatchVerification {
+  job_id: string;
+  deployment_id: string;
+  node_id: string;
+  state: string;
+  current_state: string;
+  promotion_eligible: boolean;
+	current_reasons?: string[];
+  execution_completed_at?: string;
+  updated_at: string;
+  baseline: Array<{ name: string; installed_version: string; fixed_version?: string; cve_id: string }>;
+  evidence: { reason?: string; assessment_id?: string };
+}
+
+export interface PatchHealthEvidence {
+  current: boolean;
+  evidence: { observed_at: string; boot_id: string; reboot_required: boolean | null; package_audit: string; service_health: string; services_complete: boolean; consumers_complete: boolean };
+}
+
+export interface UpdateCandidate {
+  review?: {state: string; summary: string; evaluated_at: string; evidence_valid_until?: string; findings_addressed: string[]; dependencies: string; reboot: string; health: string; urgency: string; required_steps: string[]};
+  name: string; arch: string; installed_version: string; inventory_generation: string;
+  coverage: string; security_fix_applicable: boolean; repository_verified: boolean; version_relation: string; reason: string;
+  fix_boundaries: Array<{ cve_id: string; severity: string; fixed_version: string; advisory_url: string; currently_affected?: boolean }>;
+  repository_observation?: { candidate_version: string; observed_at: string; state: string; reason: string; repository: string; vendor: string; suite: string; component: string; expires_at: string; release_sha256: string; index_sha256: string; artifact_sha256: string };
 }
 
 export interface NodeService {
@@ -2614,15 +2721,19 @@ export interface DownloadedFile {
   blob: Blob;
   filename?: string;
   contentType?: string;
+  archiveId?: string;
+  sha256?: string;
 }
 
 export class APIError extends Error {
   public readonly status: number;
+  public readonly authReason?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, authReason?: string) {
     super(message);
     this.name = "APIError";
     this.status = status;
+    this.authReason = authReason;
   }
 }
 
@@ -2660,7 +2771,7 @@ export class APIClient {
 
   private readonly baseUrl: string;
   private token: string | null | undefined;
-  private unauthorizedHandler?: () => void;
+  private unauthorizedHandler?: (reason?: string | null) => void;
 
   constructor({ baseUrl, token }: APIClientOptions = {}) {
     const configured =
@@ -2690,7 +2801,7 @@ export class APIClient {
     this.token = token;
   }
 
-  onUnauthorized(handler?: () => void): void {
+  onUnauthorized(handler?: (reason?: string | null) => void): void {
     this.unauthorizedHandler = handler;
   }
 
@@ -2879,6 +2990,14 @@ export class APIClient {
 
   async saveNetworkOnboarding(payload: { test_id: string; display_name: string; type: string; site: string; group: string; telemetry_sources: string[] }): Promise<NetworkTarget> {
     return this.request('/api/v1/network-onboarding/save', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  async getNetworkOnboardingPolicy(): Promise<NetworkOnboardingPolicy> {
+    return this.request('/api/v1/network-onboarding/policy');
+  }
+
+  async updateNetworkOnboardingPolicy(payload: { allowed_cidrs: string[] }): Promise<NetworkOnboardingPolicy> {
+    return this.request('/api/v1/network-onboarding/policy', { method: 'PUT', body: JSON.stringify(payload) });
   }
 
   async getNetworkTarget(id: string): Promise<NetworkTarget> {
@@ -3171,9 +3290,9 @@ export class APIClient {
     };
   }
 
-  async listNodePackages(nodeId: string): Promise<{ data: NodePackage[] }> {
+  async listNodePackages(nodeId: string): Promise<{ data: NodePackage[]; assessment?: NodeAssessment | null; patch_verifications?: PatchVerification[] | null; update_candidates?: UpdateCandidate[] | null; patch_health?: PatchHealthEvidence | null }> {
     const encoded = encodeURIComponent(nodeId);
-    return this.request<{ data: NodePackage[] }>(
+    return this.request<{ data: NodePackage[]; assessment?: NodeAssessment | null; patch_verifications?: PatchVerification[] | null; update_candidates?: UpdateCandidate[] | null; patch_health?: PatchHealthEvidence | null }>(
       `/api/v1/nodes/${encoded}/packages`,
     );
   }
@@ -3429,6 +3548,30 @@ export class APIClient {
     };
   }
 
+  async migrateAuthenticationIdentity(userID: string, body: {expected_revision: string; authority: string; subject: string; reason: string; preserve_as_administrator: boolean}): Promise<GlobalRoleSourceEvidence> {
+    return this.request<GlobalRoleSourceEvidence>(`/api/v1/users/${encodeURIComponent(userID)}/authentication-migration`, {method:'POST',body:JSON.stringify(body)});
+  }
+
+  async previewDirectoryMigration(userID: string): Promise<{email: string; revision: string; identity_key: string; directory_dn: string}> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userID)}/directory-migration`);
+  }
+
+  async applyDirectoryMigration(userID: string, body: {expected_revision: string; expected_identity_key: string; reason: string; preserve_existing_grants: boolean}): Promise<{migrated: boolean; detail: string}> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userID)}/directory-migration`, {method:'POST',body:JSON.stringify(body)});
+  }
+
+  async getGlobalRoleSources(userID: string): Promise<GlobalRoleSourceEvidence> {
+    return this.request<GlobalRoleSourceEvidence>(`/api/v1/users/${encodeURIComponent(userID)}/role-sources`);
+  }
+
+  async changeAdministratorRoleSource(userID: string, body: {assignment_id: string; expected_revision: string; reason: string; action: 'set_expiry' | 'revoke'; expires_at?: string}): Promise<GlobalRoleSourceEvidence> {
+    return this.request<GlobalRoleSourceEvidence>(`/api/v1/users/${encodeURIComponent(userID)}/role-sources`, {method: 'POST', body: JSON.stringify(body)});
+  }
+
+  async reviewGlobalRoleSource(userID: string, body: {assignment_id: string; expected_revision: string; reason: string}): Promise<GlobalRoleSourceEvidence> {
+    return this.request<GlobalRoleSourceEvidence>(`/api/v1/users/${encodeURIComponent(userID)}/role-sources`, {method: 'POST', body: JSON.stringify(body)});
+  }
+
   async getUser(userID: string): Promise<User> {
     const encoded = encodeURIComponent(userID);
     return this.request<User>(`/api/v1/users/${encoded}`);
@@ -3441,7 +3584,7 @@ export class APIClient {
     const encoded = encodeURIComponent(userID);
     return this.request<User>(`/api/v1/users/${encoded}`, {
       method: "PATCH",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({...payload, role_scope: 'global'}),
     });
   }
 
@@ -3774,6 +3917,7 @@ export class APIClient {
     params: ListAuditLogsParams = {},
   ): Promise<PaginatedResponse<AuditLog>> {
     const search = new URLSearchParams();
+    if (params.scope) search.set("scope", params.scope);
     if (params.tenant_id) search.set("tenant_id", params.tenant_id);
     if (params.actor_type) search.set("actor_type", params.actor_type);
     if (params.action) search.set("action", params.action);
@@ -4865,6 +5009,34 @@ export class APIClient {
     );
   }
 
+  async getPatchOrganizationPolicy(tenantId:string):Promise<OrganizationPolicyResponse>{return this.request(`/api/v1/patch/organization-policy?tenant_id=${encodeURIComponent(tenantId)}`);}
+  async getTenantRoleControls(tenantId:string):Promise<TenantRoleResponse>{return this.request(`/api/v1/tenant-role-controls?tenant_id=${encodeURIComponent(tenantId)}`);}
+  async saveTenantRoleControl(tenantId:string,change:TenantRoleChange):Promise<{saved:boolean;global_assignments_changed:false}>{return this.request(`/api/v1/tenant-role-controls?tenant_id=${encodeURIComponent(tenantId)}`,{method:'POST',body:JSON.stringify(change)});}
+  async savePatchOrganizationPolicy(tenantId:string,expectedRevision:number,action:string,policy:OrganizationPolicy):Promise<OrganizationPolicyRecord>{return this.request(`/api/v1/patch/organization-policy?tenant_id=${encodeURIComponent(tenantId)}`,{method:'POST',body:JSON.stringify({expected_revision:expectedRevision,action,policy})});}
+  async getPatchReviews(tenantId:string,exportEvidence=false,page?:{cursor?:string;historyCursor?:number;limit?:number}):Promise<PatchReviewResponse>{
+    const query=new URLSearchParams({tenant_id:tenantId});if(exportEvidence)query.set('action','export');if(page?.cursor)query.set('cursor',page.cursor);if(page?.historyCursor)query.set('history_cursor',String(page.historyCursor));if(page?.limit)query.set('limit',String(page.limit));
+    return this.request(`/api/v1/patch/reviews?${query}`);
+  }
+  async downloadPatchReviewEvidence(tenantId:string):Promise<DownloadedFile>{return this.download(`/api/v1/patch/reviews?tenant_id=${encodeURIComponent(tenantId)}&action=export`);}
+  async getPatchReviewOperations(tenantId:string):Promise<PatchOperationsResponse>{return this.request(`/api/v1/patch/review-operations?tenant_id=${encodeURIComponent(tenantId)}`);}
+	async getPatchAutomationRuns(tenantId:string):Promise<{runs:import('@/features/patch-management/operationsTypes').PatchAutomationRun[];limit:number}>{return this.request(`/api/v1/patch/automation-runs?tenant_id=${encodeURIComponent(tenantId)}`);}
+	async checkPatchAutomationReadiness(tenantId:string,nodeId:string):Promise<{ready:boolean;reason:string;installation_authorized:false}>{return this.request(`/api/v1/patch/automation-runs?tenant_id=${encodeURIComponent(tenantId)}&action=readiness`,{method:'POST',body:JSON.stringify({node_id:nodeId})});}
+	async schedulePatchAutomation(tenantId:string,approvalId:string,revision:number,notBefore:string):Promise<import('@/features/patch-management/operationsTypes').PatchAutomationRun>{return this.request(`/api/v1/patch/automation-runs?tenant_id=${encodeURIComponent(tenantId)}&action=schedule`,{method:'POST',body:JSON.stringify({approval_id:approvalId,revision,not_before:notBefore})});}
+	async cancelPatchAutomation(tenantId:string,runId:string):Promise<{cancelled:boolean}>{return this.request(`/api/v1/patch/automation-runs?tenant_id=${encodeURIComponent(tenantId)}&action=cancel`,{method:'POST',body:JSON.stringify({run_id:runId})});}
+  async savePatchReviewOperations(tenantId:string,expectedRevision:number,policy:PatchReviewOperationsPolicy):Promise<PatchOperationsResponse['operations']>{return this.request(`/api/v1/patch/review-operations?tenant_id=${encodeURIComponent(tenantId)}`,{method:'PUT',body:JSON.stringify({expected_revision:expectedRevision,policy})});}
+  async previewPatchReviewRetention(tenantId:string):Promise<PatchRetentionPreview>{return this.request(`/api/v1/patch/review-operations?tenant_id=${encodeURIComponent(tenantId)}&action=retention_preview`,{method:'POST',body:'{}'});}
+  async purgePatchReviewRetention(tenantId:string,preview:PatchRetentionPreview,archiveId:string,destination:string):Promise<{deleted:number}>{return this.request(`/api/v1/patch/review-operations?tenant_id=${encodeURIComponent(tenantId)}&action=retention_purge`,{method:'POST',body:JSON.stringify({revision:preview.revision,cutoff:preview.cutoff,sha256:preview.sha256,archive_id:archiveId,archive_destination:destination,verified_archive:true})});}
+  async checkPatchReviewEscalations(tenantId:string):Promise<{delivered:number;channel:string}>{return this.request(`/api/v1/patch/review-operations?tenant_id=${encodeURIComponent(tenantId)}&action=escalation_check`,{method:'POST',body:'{}'});}
+  async savePatchReviewPolicy(tenantId:string,expectedRevision:number,policy:PatchReviewPolicy):Promise<PatchReviewPolicyRecord>{
+    return this.request(`/api/v1/patch/reviews?tenant_id=${encodeURIComponent(tenantId)}`,{method:'PUT',body:JSON.stringify({expected_revision:expectedRevision,policy})});
+  }
+  async simulatePatchPriority(tenantId:string,input:PatchPriorityInput):Promise<{simulation:true;decision:PatchPriorityDecision}>{
+    return this.request(`/api/v1/patch/reviews?tenant_id=${encodeURIComponent(tenantId)}&action=simulate`,{method:'POST',body:JSON.stringify(input)});
+  }
+  async savePatchFindingReview(tenantId:string,findingId:string,expectedRevision:number,tracking:PatchFindingTracking):Promise<unknown>{
+    return this.request(`/api/v1/patch/reviews?tenant_id=${encodeURIComponent(tenantId)}&action=tracking`,{method:'POST',body:JSON.stringify({finding_id:findingId,expected_revision:expectedRevision,tracking})});
+  }
+
   async listPatchDeployments(params: {
     tenantId: string;
     limit?: number;
@@ -4882,10 +5054,15 @@ export class APIClient {
   }
 
   async createPatchDeployment(payload: {
+ online_plan?:ExactOnlinePlan;
+	 published_offline_plan_sha256?: string;
+	 offline_content?: OfflinePatchContent;
     tenant_id: string;
     node_ids?: string[];
     mode?: "direct" | "proxy" | "airgapped" | "auto";
     reason?: string;
+    package_allowlist?: string[];
+    post_patch_rescan?: boolean;
   }): Promise<PatchDeployResponse> {
     return this.request<PatchDeployResponse>("/api/v1/patch/deployments", {
       method: "POST",
@@ -4953,6 +5130,30 @@ export class APIClient {
     );
   }
 
+  async getOfflineRepository(nodeId: string): Promise<{repository: ApprovedOfflineRepository | null; repository_path?: string}> {
+    return this.request(`/api/v1/patch/offline/repository?node_id=${encodeURIComponent(nodeId)}`);
+  }
+
+  async saveOfflineRepository(nodeId: string, repository: ApprovedOfflineRepository): Promise<{repository: ApprovedOfflineRepository; repository_path: string}> {
+    return this.request('/api/v1/patch/offline/repository', {method: 'PUT', body: JSON.stringify({node_id: nodeId, repository})});
+  }
+
+  async prepareOnlinePlan(nodeId:string,mode:'direct'|'proxy',packages:string[]):Promise<OfflinePreparationStatus>{
+ return this.request('/api/v1/patch/online/prepare',{method:'POST',body:JSON.stringify({node_id:nodeId,mode,packages})});
+ }
+ async getOnlinePreparation(nodeId:string,jobId?:string):Promise<OfflinePreparationStatus>{
+ return this.request('/api/v1/patch/online/prepare?node_id='+encodeURIComponent(nodeId)+(jobId?'&job_id='+encodeURIComponent(jobId):''));
+ }
+ async prepareOfflinePlan(nodeId: string, repositoryId: string, packages: {name: string; version: string}[]): Promise<OfflinePreparationStatus> {
+    return this.request('/api/v1/patch/offline/prepare', {method: 'POST', body: JSON.stringify({node_id: nodeId, repository_id: repositoryId, packages})});
+  }
+
+  async getOfflinePreparation(nodeId: string, jobId?: string): Promise<OfflinePreparationStatus> {
+    const params = new URLSearchParams({node_id: nodeId});
+    if (jobId) params.set('job_id', jobId);
+    return this.request(`/api/v1/patch/offline/prepare?${params}`);
+  }
+
   async upsertNodePatchConfig(payload: {
     node_id: string;
     mode: "direct" | "proxy" | "airgapped";
@@ -5017,6 +5218,15 @@ export class APIClient {
   }
 
   // ── Squid proxies ──────────────────────────────────────────────────────
+  async getProxyManagement(id: string): Promise<ProxyManagementView> {
+    return this.request<ProxyManagementView>(`/api/v1/patch/proxies/${encodeURIComponent(id)}/management`);
+  }
+  async bindProxyManagement(id: string, payload: {node_id: string; client_cidrs: string[]; probe_urls: string[]}): Promise<{management: ProxyManagement}> {
+    return this.request(`/api/v1/patch/proxies/${encodeURIComponent(id)}/management`, {method: 'POST', body: JSON.stringify(payload)});
+  }
+  async requestProxyLifecycle(id: string, action: 'install' | 'reconfigure' | 'remove', payload: {expected_revision: number; whitelist: string[]; client_cidrs: string[]; probe_urls: string[]; squid_version?: string}): Promise<{job_id: string; status: string}> {
+    return this.request(`/api/v1/patch/proxies/${encodeURIComponent(id)}${action === 'remove' ? '' : `/${action}`}`, {method: action === 'remove' ? 'DELETE' : 'POST', body: JSON.stringify(payload)});
+  }
   async listSquidProxies(tenantId: string): Promise<{ proxies: SquidProxy[] }> {
     return this.request<{ proxies: SquidProxy[] }>(
       `/api/v1/patch/proxies?tenant_id=${encodeURIComponent(tenantId)}`,
@@ -5193,6 +5403,13 @@ export class APIClient {
     );
   }
 
+  async generateAlertAIReview(id: string): Promise<AlertAIReview> {
+    return this.request<AlertAIReview>(
+      "/api/v1/alerts/" + encodeURIComponent(id) + "/forensic-review",
+      { method: "POST" },
+    );
+  }
+
   async getAlert(id: string): Promise<Alert> {
     return this.request<Alert>(`/api/v1/alerts/${encodeURIComponent(id)}`);
   }
@@ -5223,12 +5440,12 @@ export class APIClient {
     );
   }
 
-  async reviewAlert(id: string, action: 'approve_close' | 'reopen'): Promise<Alert> {
+  async reviewAlert(id: string, action: 'approve_close' | 'reopen', dispositionUpdatedAt?: string): Promise<Alert> {
     return this.request<Alert>(
       `/api/v1/alerts/${encodeURIComponent(id)}/review`,
       {
         method: "POST",
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, disposition_updated_at: dispositionUpdatedAt }),
       },
     );
   }
@@ -5507,6 +5724,13 @@ export class APIClient {
     return `${this.baseUrl}/api/v1/agent/bundle?${search.toString()}`;
   }
 
+  async downloadAgentBundle(options: BundleDownloadOptions): Promise<DownloadedFile> {
+    const search = new URLSearchParams({ os: options.os, arch: options.arch, token: options.token });
+    // A 401 can describe the enrollment credential rather than the user's
+    // session. Show that error without discarding the signed-in session.
+    return this.download(`/api/v1/agent/bundle?${search.toString()}`, false);
+  }
+
   async listOfflineContentBundles(params: {
     tenantId: string;
     bundleId?: string;
@@ -5557,6 +5781,46 @@ export class APIClient {
     );
   }
 
+  listServerInvestigations(nodeId: string) {
+    return this.request<ServerInvestigation[]>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations`);
+  }
+
+  getServerInvestigation(nodeId: string, id: string) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}`);
+  }
+
+  createServerInvestigation(nodeId: string, start: string, end: string, title?: string) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations`, {
+      method: 'POST', body: JSON.stringify({ start, end, title }),
+    });
+  }
+
+  updateServerInvestigation(nodeId: string, id: string, payload: InvestigationUpdate) {
+    return this.request<ServerInvestigation>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+  }
+
+  listForensicArtifacts(nodeId: string, id: string) {
+    return this.request<ForensicArtifact[]>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts`);
+  }
+
+  preserveForensicArtifact(nodeId: string, id: string, revision: number, kind: ForensicArtifact['kind'], bytes: Blob, evidenceID?: string) {
+    const query = new URLSearchParams({ revision: String(revision), kind });
+    if (evidenceID) query.set('evidence_id', evidenceID);
+    return this.request<ForensicArtifact>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts?${query}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes,
+    });
+  }
+
+  verifyForensicArtifact(nodeId: string, id: string, artifactID: string) {
+    return this.request<ForensicArtifact>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactID)}`);
+  }
+
+  downloadForensicArtifact(nodeId: string, id: string, artifactID: string) {
+    return this.download(`/api/v1/nodes/${encodeURIComponent(nodeId)}/investigations/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactID)}?download=1`);
+  }
+
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
@@ -5572,12 +5836,13 @@ export class APIClient {
         response.status === HTTP_STATUS_UNAUTHORIZED &&
         this.unauthorizedHandler
       ) {
-        this.unauthorizedHandler();
+        this.unauthorizedHandler(response.headers.get("X-ControlOne-Auth-Reason"));
       }
       const message = await safeErrorMessage(response);
       throw new APIError(
         message || `Request failed with status ${response.status}`,
         response.status,
+        response.headers.get("X-ControlOne-Auth-Reason") ?? undefined,
       );
     }
 
@@ -5592,7 +5857,7 @@ export class APIClient {
     return (await response.json()) as T;
   }
 
-  private async download(path: string): Promise<DownloadedFile> {
+  private async download(path: string, invalidateSessionOnUnauthorized = true): Promise<DownloadedFile> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       headers: {
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
@@ -5601,15 +5866,16 @@ export class APIClient {
 
     if (!response.ok) {
       if (
-        response.status === HTTP_STATUS_UNAUTHORIZED &&
+        invalidateSessionOnUnauthorized && response.status === HTTP_STATUS_UNAUTHORIZED &&
         this.unauthorizedHandler
       ) {
-        this.unauthorizedHandler();
+        this.unauthorizedHandler(response.headers.get("X-ControlOne-Auth-Reason"));
       }
       const message = await safeErrorMessage(response);
       throw new APIError(
         message || `Download failed with status ${response.status}`,
         response.status,
+        response.headers.get("X-ControlOne-Auth-Reason") ?? undefined,
       );
     }
 
@@ -5619,6 +5885,8 @@ export class APIClient {
         response.headers.get("Content-Disposition"),
       ),
       contentType: response.headers.get("Content-Type") ?? undefined,
+      archiveId: response.headers.get('X-Patch-Archive-ID')??undefined,
+      sha256: response.headers.get('X-Content-SHA256')??undefined,
     };
   }
 
@@ -6107,8 +6375,8 @@ export class APIClient {
     if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
     const res = await fetch(url, { method: "POST", headers, body: formData });
     if (res.status === HTTP_STATUS_UNAUTHORIZED) {
-      this.unauthorizedHandler?.();
-      throw new APIError("Unauthorized", res.status);
+      this.unauthorizedHandler?.(res.headers.get("X-ControlOne-Auth-Reason"));
+      throw new APIError("Unauthorized", res.status, res.headers.get("X-ControlOne-Auth-Reason") ?? undefined);
     }
     if (!res.ok) {
       const msg = await safeErrorMessage(res);
@@ -7290,6 +7558,11 @@ export interface PatchDeploymentSummary {
   known_high_findings: number;
   known_kev_findings: number;
   known_patchable_findings: number;
+  assessment?: {
+    status: 'partial' | 'expired' | 'unavailable';
+    feed_count: number;
+    coverage: string;
+  };
   windows_scheduled: number;
   windows_open: number;
   windows_closing: number;
@@ -7315,6 +7588,7 @@ export interface PatchDeployment {
 }
 
 export interface NodePatchState {
+	Verification?: PatchVerification;
   ID: string;
   DeploymentID: string;
   NodeID: string;
@@ -7346,6 +7620,12 @@ export interface PatchDeployResponse {
 
 // PatchApproval mirrors patchApprovalResponse on the server.
 export interface PatchApproval {
+ online_plan?:ExactOnlinePlan;
+	 published_offline_plan_sha256?: string;
+	 offline_content?: OfflinePatchContent;
+  package_scope_available?: boolean;
+  package_allowlist?: string[];
+  package_denylist?: string[];
   id: string;
   tenant_id: string;
   deployment_id: string;
@@ -7359,6 +7639,30 @@ export interface PatchApproval {
   created_at: string;
   expires_at: string;
   job_id?: string;
+}
+
+export interface ExactOnlinePlan {
+ version:1; sha256:string; node_id:string; mode:'direct'|'proxy'; repository_hosts?:string[]; proxy_url?:string; transport_context:string;
+ installed_state_sha256:string; inputs_sha256:string; manifest_sha256:string; artifacts_sha256?:string; requested:string[];
+ resolved:{name:string;version:string}[];
+ review:{prepared_at:string;expires_at:string;changes:{name:string;installed_version:string;proposed_version:string;role:'requested'|'dependency'}[];reboot:'unknown';service_impact:'requires_operator_review'};
+}
+
+export interface OfflinePatchContent {
+  format: 2 | 3;
+  review?: {
+    prepared_at: string; expires_at: string;
+    changes: {name:string; installed_version:string; proposed_version:string; role:'requested'|'dependency'}[];
+    reboot: 'unknown'; service_impact: 'requires_operator_review';
+  };
+  manifest_sha256: string;
+  installed_status_sha256: string;
+  keyring_sha256: string;
+  suite: string;
+  component: string;
+  architecture: string;
+  requested: { name: string; version: string }[];
+  resolved: { name: string; version: string }[];
 }
 
 // ── Patch Management — Wave C (proxy / airgapped / Squid / windows) ──────
@@ -7386,12 +7690,28 @@ export interface MaintenanceWindow {
   UpdatedAt: string;
 }
 
+export interface ProxyManagement {
+  proxy_id: string;
+  node_id: string;
+  revision: number;
+  client_cidrs: string[];
+  probe_urls: string[];
+  last_job_id?: string;
+}
+export interface ProxyManagementView {
+  message?: string;
+  management: ProxyManagement | null;
+  job: Job | null;
+  eligible: boolean;
+  reason: string;
+}
 export interface SquidProxy {
+  Evidence?: {state: string; message: string; job_id?: string};
   ID: string;
   TenantID: string;
   Host: string;
   Port: number;
-  Status: "installing" | "healthy" | "degraded" | "removing" | "removed";
+  Status: "registered" | "installing" | "healthy" | "degraded" | "removing" | "removed";
   Whitelist: string[];
   LastValidatedAt?: string;
   LastError?: string;

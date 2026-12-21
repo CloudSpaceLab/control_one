@@ -18,6 +18,8 @@ import (
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/storage"
 	"github.com/CloudSpaceLab/control_one/internal/connectordiscovery"
 	"github.com/CloudSpaceLab/control_one/internal/contentpacks"
+	"github.com/CloudSpaceLab/control_one/internal/packageinventory"
+	"github.com/CloudSpaceLab/control_one/internal/patchsupport"
 )
 
 // enrollmentPendingTimeout controls how long a node may sit in
@@ -44,11 +46,14 @@ const (
 // Everything is optional — the essential signal is that the agent called us,
 // using a client cert whose CN matches the node id.
 type heartbeatRequest struct {
-	AgentVersion    string                    `json:"agent_version"`
-	Capabilities    []string                  `json:"capabilities,omitempty"`
-	AgentReleaseSeq int                       `json:"agent_release_seq,omitempty"`
-	RuntimeProfile  string                    `json:"agent_runtime_profile,omitempty"`
-	CollectorState  []heartbeatCollectorState `json:"collector_state,omitempty"`
+	PublishedOnlinePlan   *patchsupport.OnlinePlanReport    `json:"published_online_plan,omitempty"`
+	PublishedOfflinePlans *patchsupport.PublishedPlanReport `json:"published_offline_plans,omitempty"`
+	PatchRuntime          *patchsupport.Runtime             `json:"patch_runtime,omitempty"`
+	AgentVersion          string                            `json:"agent_version"`
+	Capabilities          []string                          `json:"capabilities,omitempty"`
+	AgentReleaseSeq       int                               `json:"agent_release_seq,omitempty"`
+	RuntimeProfile        string                            `json:"agent_runtime_profile,omitempty"`
+	CollectorState        []heartbeatCollectorState         `json:"collector_state,omitempty"`
 
 	AgentSelfMetrics *heartbeatAgentSelfMetrics `json:"agent_self_metrics,omitempty"`
 
@@ -56,13 +61,16 @@ type heartbeatRequest struct {
 	// these; new agents send firewall every heartbeat and os_packages only
 	// when the hash changed, 24h elapsed, or the server requested a full
 	// inventory on the previous response.
-	OSPackages     []heartbeatPackage       `json:"os_packages,omitempty"`
-	PackageHash    string                   `json:"package_hash,omitempty"`
-	PackageCount   int                      `json:"package_count,omitempty"`
-	KernelVersion  string                   `json:"kernel_version,omitempty"`
-	OSVersion      string                   `json:"os_version,omitempty"`
-	ServerPurposes []heartbeatServerPurpose `json:"server_purposes,omitempty"`
-	FirewallState  *heartbeatFirewallState  `json:"firewall_state,omitempty"`
+	OSPackages       []heartbeatPackage                      `json:"os_packages,omitempty"`
+	PackageSnapshot  *packageinventory.Snapshot              `json:"package_snapshot,omitempty"`
+	UpdateCandidates []packageinventory.CandidateObservation `json:"update_candidates,omitempty"`
+	PatchHealth      *packageinventory.Health                `json:"patch_health,omitempty"`
+	PackageHash      string                                  `json:"package_hash,omitempty"`
+	PackageCount     int                                     `json:"package_count,omitempty"`
+	KernelVersion    string                                  `json:"kernel_version,omitempty"`
+	OSVersion        string                                  `json:"os_version,omitempty"`
+	ServerPurposes   []heartbeatServerPurpose                `json:"server_purposes,omitempty"`
+	FirewallState    *heartbeatFirewallState                 `json:"firewall_state,omitempty"`
 
 	// CompletedActions reports the outcome of pending_actions the agent
 	// processed since the last heartbeat.
@@ -183,6 +191,7 @@ type heartbeatResponse struct {
 	ApprovedLogSources     []nodeApprovedLogSource               `json:"approved_log_sources,omitempty"`
 	PendingActions         []string                              `json:"pending_actions,omitempty"`
 	FullInventoryRequested bool                                  `json:"full_inventory_requested,omitempty"`
+	AcknowledgedPatchJobs  []string                              `json:"acknowledged_patch_jobs,omitempty"`
 }
 
 // handleNodeHeartbeat is the mTLS endpoint the agent hits every heartbeat
@@ -259,6 +268,19 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 			s.logger.Warn("update agent version", zap.Error(verr))
 		}
 	}
+	if updated, rerr := s.updatePatchRuntime(r.Context(), node, body.PatchRuntime); rerr != nil {
+		s.logger.Warn("update patch runtime", zap.Error(rerr))
+	} else {
+		node = updated
+	}
+	if updated, perr := s.updatePublishedOfflinePlans(r.Context(), node, body.PublishedOfflinePlans); perr != nil {
+		s.logger.Warn("update published offline plans", zap.Error(perr))
+	} else {
+		node = updated
+	}
+	if updated, err := s.updateOnlinePlanReport(r.Context(), node, body.PublishedOnlinePlan); err == nil {
+		node = updated
+	}
 	if len(body.Capabilities) > 0 {
 		if updated, uerr := s.updateNodeAgentCapabilities(r.Context(), node, body.Capabilities); uerr != nil {
 			s.logger.Warn("update agent capabilities", zap.Error(uerr))
@@ -285,6 +307,15 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 		node = updated
 	}
 
+	if body.PatchHealth != nil {
+		if healthStore, ok := s.store.(interface {
+			RecordPatchHealth(context.Context, uuid.UUID, packageinventory.Health) error
+		}); ok {
+			if err := healthStore.RecordPatchHealth(r.Context(), nodeID, *body.PatchHealth); err != nil {
+				s.logger.Warn("persist patch health", zap.Error(err))
+			}
+		}
+	}
 	fullInventoryRequested := s.processHeartbeatInventory(r.Context(), nodeID, body)
 	s.processHeartbeatFirewall(r.Context(), nodeID, body)
 	if s.processHeartbeatCompletedActions(r.Context(), nodeID, body.CompletedActions) {
@@ -313,6 +344,7 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 		Activated:              activated,
 		NetworkPolicy:          networkPolicy,
 		FullInventoryRequested: fullInventoryRequested,
+		AcknowledgedPatchJobs:  s.persistedPatchCompletionAcknowledgments(r.Context(), nodeID, body.CompletedActions),
 	}
 	// Deliver tenant capture-filter policy back to the agent so collectors
 	// hot-reload without a restart. Storage layer returns defaults when no
@@ -350,6 +382,9 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 		resp.Reason = &reason
 	}
 	// Check for queued self-update and signal the agent.
+	resp.PendingActions = append(resp.PendingActions, s.offlinePreparationActions(r.Context(), node)...)
+	resp.PendingActions = append(resp.PendingActions, s.onlinePreparationActions(r.Context(), node)...)
+	resp.PendingActions = append(resp.PendingActions, s.proxyLifecycleActions(r.Context(), node)...)
 	if pendingJob, jerr := s.store.GetPendingAgentUpdateJob(r.Context(), nodeID); jerr == nil && pendingJob != nil {
 		// A node-scoped update is an explicit operator request, so it must not
 		// get stranded behind a tenant rollout wave. The agent still validates
@@ -400,7 +435,16 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 	// proxy/airgapped/direct deployments dispatch correctly — hard-coding
 	// JobTypePatchDeployDirect (PR 51 audit, bugs §3.3 #5) silently misrouted
 	// the other two modes because the agent switches on the prefix.
-	if pending, perr := s.store.ListPendingNodePatchStates(r.Context(), nodeID); perr == nil {
+	patchDispatchReady := true
+	if recovery, ok := s.store.(interface {
+		ReconcileIncompletePatchDispatches(context.Context, uuid.UUID) (int, error)
+	}); ok {
+		if _, err := recovery.ReconcileIncompletePatchDispatches(r.Context(), nodeID); err != nil {
+			patchDispatchReady = false
+			s.logger.Warn("patch dispatch reconciliation unavailable", zap.Error(err))
+		}
+	}
+	if pending, perr := s.store.ListPendingNodePatchStates(r.Context(), nodeID); perr == nil && patchDispatchReady {
 		for _, ps := range pending {
 			if ps.JobID == nil {
 				continue
@@ -414,10 +458,11 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request, nod
 				continue
 			}
 			actionType := job.Type
-			if actionType == "" {
-				// Defensive fallback: if a row somehow lost its type, default
-				// to direct rather than dropping the action silently.
-				actionType = JobTypePatchDeployDirect
+			if job.TenantID != ps.TenantID || !agentUpdateJobTargetsNode(*job, nodeID) || job.Status == storage.JobStatusCancelled || job.Status == storage.JobStatusFailed || job.Status == storage.JobStatusSucceeded {
+				continue
+			}
+			if actionType != JobTypePatchDeployDirect && actionType != JobTypePatchDeployProxy && actionType != JobTypePatchDeployAirgapped {
+				continue
 			}
 			resp.PendingActions = append(resp.PendingActions, actionType+":"+ps.JobID.String())
 			if uerr := s.store.UpdateJobStatus(r.Context(), *ps.JobID, storage.JobStatusRunning, "agent notified via heartbeat", nil); uerr != nil {
@@ -753,9 +798,18 @@ func mergeHeartbeatNetworkObservations(existingRaw any, items []heartbeatNetwork
 	}
 	out := make([]map[string]any, 0, capHint)
 	index := map[string]int{}
+	currentInterfaces := map[string]bool{}
+	for _, item := range items {
+		if item.Source == "agent_interface_snapshot" {
+			currentInterfaces[networkObservationKey(strings.ToLower(strings.TrimSpace(item.Kind)), strings.TrimSpace(item.Value))] = true
+		}
+	}
 	for _, obs := range existing {
 		kind := strings.ToLower(strings.TrimSpace(obs.Kind))
 		value := strings.TrimSpace(obs.Value)
+		if obs.Source == "agent_interface_snapshot" && len(currentInterfaces) > 0 && !currentInterfaces[networkObservationKey(kind, value)] {
+			continue
+		}
 		if kind == "" || value == "" {
 			continue
 		}
@@ -788,7 +842,7 @@ func mergeHeartbeatNetworkObservations(existingRaw any, items []heartbeatNetwork
 			entry := out[idx]
 			firstSeen, _ := entry["first_seen_at"].(string)
 			lastSeen, _ := entry["last_seen_at"].(string)
-			if entry["source"] == source && labelInt(entry, "confidence", 0) == confidence && firstSeen != "" && lastSeen != "" {
+			if source != "agent_interface_snapshot" && entry["source"] == source && labelInt(entry, "confidence", 0) == confidence && firstSeen != "" && lastSeen != "" {
 				continue
 			}
 			if firstSeen == "" {
@@ -854,7 +908,7 @@ func networkObservationKey(kind, value string) string {
 
 // processHeartbeatCompletedActions reads agent-reported outcomes for actions
 // dispatched on previous heartbeats.
-func (s *Server) processHeartbeatCompletedActions(ctx context.Context, _ uuid.UUID, completed []heartbeatCompletedAction) bool {
+func (s *Server) processHeartbeatCompletedActions(ctx context.Context, reportingNodeID uuid.UUID, completed []heartbeatCompletedAction) bool {
 	if len(completed) == 0 {
 		return false
 	}
@@ -866,6 +920,12 @@ func (s *Server) processHeartbeatCompletedActions(ctx context.Context, _ uuid.UU
 			continue
 		}
 		switch c.Action {
+		case "squid.install", "squid.reconfigure", "squid.remove":
+			s.completeProxyLifecycle(ctx, reportingNodeID, c)
+		case patchsupport.PrepareOnlineJob:
+			s.completeOnlinePreparation(ctx, reportingNodeID, c)
+		case patchsupport.PrepareOfflineJob:
+			s.completeOfflinePreparation(ctx, reportingNodeID, c)
 		case JobTypeAgentUpdate:
 			if c.Status == "succeeded" {
 				fields := map[string]any{}
@@ -965,9 +1025,56 @@ func (s *Server) processHeartbeatCompletedActions(ctx context.Context, _ uuid.UU
 			if ps == nil {
 				continue
 			}
+			// Bind completion to the authenticated node and persisted dispatch.
+			// The submitted job ID/action are untrusted agent input.
+			job, jerr := s.store.GetJob(ctx, jobID)
+			if jerr != nil || job == nil || reportingNodeID == uuid.Nil ||
+				ps.NodeID != reportingNodeID || job.TenantID != ps.TenantID ||
+				job.Type != c.Action || job.Status == storage.JobStatusCancelled || ps.JobID == nil || *ps.JobID != jobID {
+				s.logger.Warn("reject patch completion ownership or action mismatch", zap.String("job_id", jobID.String()))
+				continue
+			}
+			var dispatched patchJobPayload
+			if err := json.Unmarshal(job.Payload, &dispatched); err != nil ||
+				dispatched.NodeID != ps.NodeID.String() || dispatched.DeploymentID != ps.DeploymentID.String() || dispatched.NodePatchStateID != ps.ID.String() {
+				s.logger.Warn("reject patch completion dispatch mismatch", zap.String("job_id", jobID.String()))
+				continue
+			}
+			terminalMatch := (ps.Status == "applied" && c.Status == "succeeded") || (ps.Status == "failed" && c.Status == "failed")
+			if (c.Status != "succeeded" && c.Status != "failed") || (ps.Status != "pending" && !terminalMatch) {
+				continue
+			}
+			atomicStore, atomicCompletion := s.store.(interface {
+				CompletePatchJob(context.Context, storage.CompletePatchJobParams) (bool, error)
+			})
+			if !atomicCompletion && terminalMatch && ((c.Status == "succeeded" && job.Status == storage.JobStatusSucceeded) || (c.Status == "failed" && job.Status == storage.JobStatusFailed)) {
+				if c.Status == "succeeded" && s.patchJobRequestsPostPatchRescan(ctx, jobID) {
+					requestFullInventory = true
+				}
+				continue
+			}
 			logTail, _ := c.Metadata["log_tail"].(string)
 			pkgsUpgraded := metadataInt(c.Metadata, "packages_upgraded")
 			actionPlanID := s.patchActionPlanIDForJob(ctx, jobID)
+			if atomicCompletion {
+				errMsg := strings.TrimSpace(c.Error)
+				if c.Status == "failed" && errMsg == "" {
+					errMsg = "agent reported failure"
+				}
+				health, _ := json.Marshal(c.Metadata["patch_health"])
+				_, err := atomicStore.CompletePatchJob(ctx, storage.CompletePatchJobParams{NodeID: reportingNodeID, JobID: jobID, Action: c.Action, Succeeded: c.Status == "succeeded", PackagesUpgraded: pkgsUpgraded, LogTail: logTail, Error: errMsg, Health: health})
+				if err != nil {
+					s.logger.Warn("atomic patch completion rejected", zap.Error(err), zap.String("job_id", jobID.String()))
+					continue
+				}
+				rescan := c.Status == "succeeded" || c.Action == JobTypePatchDeployAirgapped // Offline failures may have changed packages before interruption.
+				if rescan {
+					requestFullInventory = true
+				}
+				// Receipt, plan state, rollup and acknowledgment eligibility are
+				// committed by the storage transaction, including matching retries.
+				continue
+			}
 			if c.Status == "succeeded" {
 				if merr := s.store.MarkNodePatchApplied(ctx, ps.ID, pkgsUpgraded, logTail); merr != nil {
 					s.logger.Warn("mark patch applied",
@@ -1018,6 +1125,75 @@ func (s *Server) processHeartbeatCompletedActions(ctx context.Context, _ uuid.UU
 func agentUpdateAlreadyCurrent(errMsg string) bool {
 	msg := strings.ToLower(strings.TrimSpace(errMsg))
 	return strings.Contains(msg, "downgrade refused") && strings.Contains(msg, "<= current")
+}
+
+// A successful heartbeat is not an acknowledgment that a result was saved.
+// Read back both durable records and acknowledge only the matching terminal
+// result for the authenticated node. Old servers omit this field, so newer
+// agents retain results until a server capable of explicit acknowledgment runs.
+func (s *Server) persistedPatchCompletionAcknowledgments(ctx context.Context, nodeID uuid.UUID, completed []heartbeatCompletedAction) []string {
+	var acknowledged []string
+	for _, c := range completed {
+		if patchsupport.IsProxyLifecycle(c.Action) {
+			if s.proxyReceiptPersisted(ctx, nodeID, c) {
+				acknowledged = append(acknowledged, c.JobID)
+			}
+			continue
+		}
+		if c.Action == patchsupport.PrepareOfflineJob || c.Action == patchsupport.PrepareOnlineJob {
+			id, err := uuid.Parse(c.JobID)
+			if err != nil {
+				continue
+			}
+			job, err := s.store.GetJob(ctx, id)
+			node, nerr := s.store.GetNode(ctx, nodeID)
+			var receipt struct {
+				Status       string `json:"_offline_preparation_receipt"`
+				OnlineStatus string `json:"_online_preparation_receipt"`
+			}
+			if job != nil {
+				_ = json.Unmarshal(job.Payload, &receipt)
+			}
+			if c.Action == patchsupport.PrepareOnlineJob {
+				receipt.Status = receipt.OnlineStatus
+			}
+			if err == nil && nerr == nil && node != nil && job != nil && node.TenantID == job.TenantID && job.Type == c.Action && jobPayloadNodeID(job.Payload) == nodeID && (c.Status == "succeeded" || c.Status == "failed") && receipt.Status == c.Status {
+				acknowledged = append(acknowledged, c.JobID)
+			}
+			continue
+		}
+		if c.Action != JobTypePatchDeployDirect && c.Action != JobTypePatchDeployProxy && c.Action != JobTypePatchDeployAirgapped {
+			continue
+		}
+		id, err := uuid.Parse(c.JobID)
+		if err != nil {
+			continue
+		}
+		ps, err := s.store.GetNodePatchStateByJobID(ctx, id)
+		if err != nil || ps == nil || ps.NodeID != nodeID || ps.JobID == nil || *ps.JobID != id {
+			continue
+		}
+		job, err := s.store.GetJob(ctx, id)
+		if err != nil || job == nil || job.Type != c.Action || job.TenantID != ps.TenantID {
+			continue
+		}
+		var payload patchJobPayload
+		if json.Unmarshal(job.Payload, &payload) != nil || payload.NodeID != nodeID.String() || payload.DeploymentID != ps.DeploymentID.String() || payload.NodePatchStateID != ps.ID.String() {
+			continue
+		}
+		if (c.Status == "succeeded" && ps.Status == "applied" && job.Status == storage.JobStatusSucceeded) || (c.Status == "failed" && ps.Status == "failed" && job.Status == storage.JobStatusFailed) {
+			if effects, ok := s.store.(interface {
+				PatchCompletionEffectsCommitted(context.Context, uuid.UUID) (bool, error)
+			}); ok {
+				ready, err := effects.PatchCompletionEffectsCommitted(ctx, id)
+				if err != nil || !ready {
+					continue
+				}
+			}
+			acknowledged = append(acknowledged, c.JobID)
+		}
+	}
+	return acknowledged
 }
 
 func (s *Server) processHeartbeatNetworkPolicyReceipts(ctx context.Context, node *storage.Node, receipts []heartbeatNetworkPolicyReceipt) {
@@ -1280,6 +1456,14 @@ func metadataInt(m map[string]any, key string) int {
 // once every node has reported. Safe to call on every node completion —
 // it's a no-op while pendings remain.
 func (s *Server) maybeRollupPatchDeployment(ctx context.Context, deploymentID uuid.UUID) {
+	if atomic, ok := s.store.(interface {
+		RollupPatchDeployment(context.Context, uuid.UUID) error
+	}); ok {
+		if err := atomic.RollupPatchDeployment(ctx, deploymentID); err != nil {
+			s.logger.Warn("atomic patch deployment rollup", zap.Error(err))
+		}
+		return
+	}
 	rows, err := s.store.ListNodePatchStatesForDeployment(ctx, deploymentID)
 	if err != nil {
 		s.logger.Warn("rollup patch deployment", zap.Error(err))
@@ -1304,6 +1488,9 @@ func (s *Server) maybeRollupPatchDeployment(ctx context.Context, deploymentID uu
 		}
 	}
 	if pending > 0 {
+		if err := s.store.UpdatePatchDeploymentStatus(ctx, deploymentID, "in_progress", false); err != nil {
+			s.logger.Warn("mark patch deployment in progress", zap.Error(err))
+		}
 		return
 	}
 	status := "completed"
@@ -1351,6 +1538,35 @@ const fullInventoryRefreshInterval = 24 * time.Hour
 // If the agent didn't send any inventory fields (old agent or unsupported
 // platform), this is a no-op.
 func (s *Server) processHeartbeatInventory(ctx context.Context, nodeID uuid.UUID, body heartbeatRequest) bool {
+	if body.PackageSnapshot != nil {
+		items := make([]packageinventory.Item, 0, len(body.OSPackages))
+		for _, p := range body.OSPackages {
+			items = append(items, packageinventory.Item{Name: p.Name, Version: p.Version, Source: p.Source, Arch: p.Arch})
+		}
+		writer, ok := s.store.(interface {
+			ReplaceNativePackageSnapshot(context.Context, uuid.UUID, []packageinventory.Item, packageinventory.Snapshot, string) error
+		})
+		if !ok || body.PackageCount != len(items) || body.PackageSnapshot.Validate(items, time.Now().UTC()) != nil {
+			s.invalidateNativeSnapshot(ctx, nodeID, body.PackageSnapshot.ObservedAt)
+			return true
+		}
+		if err := writer.ReplaceNativePackageSnapshot(ctx, nodeID, items, *body.PackageSnapshot, body.PackageHash); err != nil {
+			s.logger.Warn("reject native package snapshot", zap.Error(err))
+			return true
+		}
+		if candidateStore, ok := s.store.(interface {
+			RecordNodeUpdateCandidates(context.Context, uuid.UUID, string, []packageinventory.CandidateObservation) error
+		}); ok {
+			if err := candidateStore.RecordNodeUpdateCandidates(ctx, nodeID, body.PackageSnapshot.SHA256, body.UpdateCandidates); err != nil {
+				s.logger.Warn("candidate observation rejected", zap.Error(err))
+				return true
+			}
+		}
+		if node, err := s.store.GetNode(ctx, nodeID); err == nil && node != nil {
+			s.refreshOfflineVulnerabilityFindingsForNode(ctx, node, body.PackageSnapshot.ObservedAt, "authoritative_native_snapshot")
+		}
+		return false
+	}
 	if body.PackageHash == "" {
 		return false
 	}
@@ -1411,6 +1627,7 @@ func (s *Server) processHeartbeatInventory(ctx context.Context, nodeID uuid.UUID
 		return true
 	}
 	if rows == 0 {
+		s.invalidateNativeSnapshot(ctx, nodeID, time.Now().UTC())
 		// Either no record exists or the hash diverged. Either way, ask for
 		// a full resend on the next heartbeat.
 		return true
@@ -1418,11 +1635,25 @@ func (s *Server) processHeartbeatInventory(ctx context.Context, nodeID uuid.UUID
 
 	// Hash matched. Cap server-side staleness at fullInventoryRefreshInterval.
 	if existing, gerr := s.store.GetNodeInventorySync(ctx, nodeID); gerr == nil && existing != nil {
+		if existing.PackageCount != body.PackageCount {
+			s.invalidateNativeSnapshot(ctx, nodeID, time.Now().UTC())
+			return true
+		}
 		if time.Since(existing.LastFullSync) >= fullInventoryRefreshInterval {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Server) invalidateNativeSnapshot(ctx context.Context, nodeID uuid.UUID, observed time.Time) {
+	if snapshots, ok := s.store.(interface {
+		InvalidateNativePackageSnapshot(context.Context, uuid.UUID, time.Time) error
+	}); ok {
+		if err := snapshots.InvalidateNativePackageSnapshot(ctx, nodeID, observed); err != nil {
+			s.logger.Warn("invalidate native completeness evidence", zap.Error(err))
+		}
+	}
 }
 
 // processHeartbeatFirewall persists the firewall snapshot in full each time.

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Cpu, Globe2, KeyRound, Network, Package, RefreshCw, Server, ShieldAlert, Trash2 } from 'lucide-react';
+import { currentAgentAddresses } from '@/lib/nodeAddresses';
+import { ArrowLeft, Cpu, Globe2, KeyRound, Network, RefreshCw, Server, ShieldAlert, Trash2 } from 'lucide-react';
 import {
   Alert,
   Eyebrow,
@@ -18,6 +19,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { RepairAgentDialog } from '@/components/nodes/RepairAgentDialog';
+import { ServerPackages } from '@/components/nodes/ServerPackages';
+import { ServerRecommendations } from '@/components/nodes/ServerRecommendations';
 import { ConnectionDetailSheet } from '@/components/investigate/ConnectionDetailSheet';
 import { LogDumpPanel } from '@/features/log-dumps/LogDumpPanel';
 import {
@@ -28,6 +31,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useApiClient } from '@/hooks/useApiClient';
+import { ServerForensics } from '@/features/server-forensics/ServerForensics';
 import { useJobs } from '@/hooks/useJobs';
 import { useNode } from '@/hooks/useNode';
 import { useToast } from '@/providers/ToastProvider';
@@ -198,10 +202,11 @@ function telemetryCollectorStates(node: import('@/lib/api').Node): TelemetryColl
 
 function TelemetryReadiness({ node }: { node: import('@/lib/api').Node }): JSX.Element {
   const collectors = telemetryCollectorStates(node);
-  const hasFailure = collectors.some((collector) => collector.state === 'stopped' && collector.backoff_reason);
+  const hasFailure = collectors.some((collector) => (collector.state === 'stopped' || collector.state === 'unsupported') && collector.backoff_reason);
   const allRunning = collectors.length > 0 && collectors.every((collector) => collector.state === 'running');
+  const limitedByProfile = collectors.some((collector) => collector.state === 'disabled') && collectors.every((collector) => collector.state === 'running' || collector.state === 'disabled');
   const tone: StateTone = hasFailure ? 'critical' : allRunning ? 'healthy' : collectors.length > 0 ? 'warning' : 'unknown';
-  const label = hasFailure ? 'Needs attention' : allRunning ? 'Ready' : collectors.length > 0 ? 'Starting' : 'Waiting for first heartbeat';
+  const label = hasFailure ? 'Needs attention' : allRunning ? 'Ready' : limitedByProfile ? 'Limited by profile' : collectors.length > 0 ? 'Starting' : 'Waiting for first heartbeat';
 
   return (
     <div className="mt-3 border-t border-border-subtle pt-3" aria-label="Telemetry readiness">
@@ -218,7 +223,7 @@ function TelemetryReadiness({ node }: { node: import('@/lib/api').Node }): JSX.E
             <div key={collector.name} className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1.5 text-[0.7rem]">
               <span className="min-w-0 truncate text-text-secondary" title={collector.name}>{collector.name}</span>
               <span className="min-w-0 text-right">
-                <span className={collector.state === 'running' ? 'text-brand-400' : collector.state === 'stopped' ? 'text-danger-300' : 'text-accent-400'}>
+                <span className={collector.state === 'running' ? 'text-brand-400' : (collector.state === 'stopped' || collector.state === 'unsupported') ? 'text-danger-300' : 'text-accent-400'}>
                   {collector.state}
                 </span>
                 {collector.backoff_reason && collector.state !== 'running' && (
@@ -234,8 +239,9 @@ function TelemetryReadiness({ node }: { node: import('@/lib/api').Node }): JSX.E
         <p className="mt-2 text-xs text-text-muted">The agent has not reported collector state yet.</p>
       )}
       {hasFailure && (
-        <p className="mt-2 text-xs text-danger-300">{collectors.find((collector) => collector.state === 'stopped' && collector.backoff_reason)?.backoff_reason}</p>
+        <p className="mt-2 text-xs text-danger-300">{collectors.find((collector) => (collector.state === 'stopped' || collector.state === 'unsupported') && collector.backoff_reason)?.backoff_reason}</p>
       )}
+      {limitedByProfile && <p className="mt-2 text-xs text-text-secondary">Some collectors are disabled by the selected runtime profile; coverage is partial.</p>}
     </div>
   );
 }
@@ -251,7 +257,7 @@ export function NodeDetail(): JSX.Element {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const { node, health, telemetry, loading, error, reload } = useNode(id);
-  const [tab, setTab] = useState<'overview' | 'activity' | 'connections' | 'rawlogs' | 'kg' | 'packages' | 'recommendations' | 'settings'>('overview');
+  const [tab, setTab] = useState<'overview' | 'activity' | 'connections' | 'rawlogs' | 'kg' | 'packages' | 'recommendations' | 'settings' | 'forensics'>('overview');
   const [refreshFeedback, setRefreshFeedback] = useState(false);
   const refreshNode = useCallback(() => {
     setRefreshFeedback(true);
@@ -357,15 +363,16 @@ export function NodeDetail(): JSX.Element {
       <AgentRepairBanner node={node} onRepair={() => setTab('settings')} />
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
-        <TabsList className="grid h-auto w-full grid-cols-2 gap-1 overflow-visible sm:inline-flex sm:w-auto sm:grid-cols-none">
-          <TabsTrigger className="w-full sm:w-auto" value="overview">Overview</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="activity">Activity</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="connections">Connections</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="rawlogs">Raw logs</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="kg">Knowledge graph</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="packages">Packages</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="recommendations">Recommendations</TabsTrigger>
-          <TabsTrigger className="w-full sm:w-auto" value="settings">Settings</TabsTrigger>
+        <TabsList aria-label="Server sections" className="flex h-auto w-full flex-wrap items-stretch gap-1 overflow-visible">
+          <TabsTrigger className="min-h-11 shrink-0" value="overview">Overview</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="activity">Activity</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="connections">Connections</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="rawlogs">Raw logs</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="forensics">Forensics</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="kg">Knowledge graph</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="packages">Packages</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="recommendations">Recommendations</TabsTrigger>
+          <TabsTrigger className="min-h-11 shrink-0" value="settings">Settings</TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview" className="pt-4">
@@ -398,11 +405,14 @@ export function NodeDetail(): JSX.Element {
         <TabsContent value="kg" className="pt-4">
           <KnowledgeGraphTab nodeId={node.id} tenantId={node.tenant_id} />
         </TabsContent>
+        <TabsContent value="forensics" className="pt-4">
+          <ServerForensics key={node.id} nodeId={node.id} />
+        </TabsContent>
         <TabsContent value="packages" className="pt-4">
-          <PackagesTab nodeId={node.id} />
+          <ServerPackages key={node.id} nodeId={node.id} />
         </TabsContent>
         <TabsContent value="recommendations" className="pt-4">
-          <RecommendationsTab nodeId={node.id} tenantId={node.tenant_id} health={health} />
+          <ServerRecommendations key={node.id} nodeId={node.id} tenantId={node.tenant_id} health={health} />
         </TabsContent>
         <TabsContent value="settings" className="pt-4">
           <SettingsTab
@@ -476,7 +486,8 @@ function OverviewTab({ node, health, cpu, mem, disk, cpuLatest, memLatest, diskL
           <Vital label="Hostname" value={node.hostname} mono />
           <Vital label="Tenant" value={node.tenant_id} mono />
           <Vital label="OS" value={`${node.os ?? '—'} · ${node.arch ?? '—'}`} />
-          <Vital label="Public IP" value={node.public_ip ?? '—'} mono />
+          <Vital label="Enrollment / configured IP" value={node.public_ip ?? '—'} mono />
+          <Vital label="Agent IPs (current)" value={currentAgentAddresses(node).join(', ') || 'Unavailable — no current observation'} mono />
           <Vital label="Agent version" value={node.agent_version ?? '—'} mono />
           <Vital label="State" value={String(node.state)} />
           <Vital label="First scan" value={formatTs(node.first_scan_at)} />
@@ -1707,254 +1718,6 @@ function KnowledgeGraphTab({ nodeId, tenantId }: { nodeId: string; tenantId: str
     </div>
   );
 
-}
-
-// PackagesTab surfaces the OS-package inventory the agent reports through
-// heartbeats. Read-only — backed by GET /api/v1/nodes/:id/packages, which
-// reads `node_packages` directly. Filter is client-side because the table
-// is bounded (~few thousand rows on a fat host) and round-tripping is wasteful.
-function PackagesTab({ nodeId }: { nodeId: string }) {
-  const api = useApiClient();
-  const [packages, setPackages] = useState<import('@/lib/api').NodePackage[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
-  // Default ON so first-paint shows application packages, not OS noise.
-  // Server flags `is_system` via name-pattern heuristic — see
-  // controlplane/internal/server/node_packages_heuristic.go.
-  const [hideSystem, setHideSystem] = useState(true);
-
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const resp = await api.listNodePackages(nodeId);
-      setPackages(resp.data ?? []);
-      setErr(null);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'load failed');
-    } finally {
-      setLoading(false);
-    }
-  }, [api, nodeId]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const systemCount = useMemo(
-    () => packages.reduce((n, p) => (p.is_system ? n + 1 : n), 0),
-    [packages],
-  );
-  const applicationCount = packages.length - systemCount;
-
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return packages.filter((p) => {
-      if (hideSystem && p.is_system) return false;
-      if (!needle) return true;
-      return (
-        p.name.toLowerCase().includes(needle) ||
-        p.version.toLowerCase().includes(needle) ||
-        p.source.toLowerCase().includes(needle)
-      );
-    });
-  }, [packages, query, hideSystem]);
-
-  const sources = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const p of packages) counts.set(p.source, (counts.get(p.source) ?? 0) + 1);
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [packages]);
-
-  const kpiLabel = hideSystem ? 'Application packages' : 'Packages';
-  const kpiValue = hideSystem ? applicationCount : packages.length;
-  const kpiHint =
-    hideSystem && systemCount > 0 ? `${systemCount} system hidden` : undefined;
-
-  return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <KpiTile
-          label={kpiLabel}
-          value={kpiValue}
-          hint={kpiHint}
-          tone="brand"
-          icon={<Package />}
-          loading={loading}
-        />
-        <KpiTile
-          label="Primary source"
-          value={sources[0]?.[0] ?? '—'}
-          tone="unknown"
-          loading={loading}
-        />
-        <KpiTile
-          label="Sources"
-          value={sources.length}
-          tone="unknown"
-          loading={loading}
-        />
-      </div>
-
-      <Panel
-        padding="md"
-        eyebrow="INVENTORY"
-        title="Installed packages"
-        actions={
-          <Button variant="ghost" size="sm" onClick={refresh} loading={loading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> {loading ? 'Refreshing…' : 'Refresh'}
-          </Button>
-        }
-      >
-        {err && <Alert variant="critical">{err}</Alert>}
-
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter by name, version, or source"
-            className="max-w-sm"
-            aria-label="Filter packages"
-          />
-          <label className="flex items-center gap-1.5 text-xs text-text-secondary">
-            <input
-              type="checkbox"
-              checked={hideSystem}
-              onChange={(e) => setHideSystem(e.target.checked)}
-              className="h-3.5 w-3.5 cursor-pointer accent-brand"
-              aria-label="Hide system packages"
-            />
-            Hide system packages
-          </label>
-          <span className="font-mono text-xs text-text-muted">
-            {filtered.length} / {packages.length}
-          </span>
-        </div>
-
-        {loading && packages.length === 0 ? (
-          <Loader label="Loading package inventory…" />
-        ) : !loading && packages.length === 0 ? (
-          <Alert variant="info" title="No package inventory yet">
-            The agent has not yet uploaded a package list for this host. The
-            first full sync runs within 24h of enrollment, or sooner when the
-            agent detects a hash drift.
-          </Alert>
-        ) : filtered.length === 0 ? (
-          <p className="text-sm text-text-muted">No packages match the current filter.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm">
-              <thead className="border-b border-border-subtle text-xs uppercase tracking-wider text-text-muted">
-                <tr>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Version</th>
-                  <th className="px-3 py-2">Source</th>
-                  <th className="px-3 py-2">Arch</th>
-                  <th className="px-3 py-2">Installed</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border-subtle">
-                {filtered.map((p) => (
-                  <tr key={`${p.name}|${p.version}|${p.arch ?? ''}`}>
-                    <td className="px-3 py-2 font-medium text-foreground">{p.name}</td>
-                    <td className="px-3 py-2 font-mono text-xs text-text-secondary">{p.version}</td>
-                    <td className="px-3 py-2">
-                      <StatusTag tone="unknown">{p.source}</StatusTag>
-                    </td>
-                    <td className="px-3 py-2 font-mono text-xs text-text-secondary">{p.arch ?? '—'}</td>
-                    <td className="px-3 py-2 font-mono text-xs text-text-secondary">
-                      {p.installed_at ? formatTs(p.installed_at) : '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Panel>
-    </div>
-  );
-}
-
-function RecommendationsTab({ nodeId, tenantId, health }: { nodeId: string; tenantId: string; health: import('@/lib/api').NodeHealthScore | null }) {
-  const api = useApiClient();
-  const [recs, setRecs] = useState<import('@/lib/api').Recommendation[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    api
-      .listRecommendations(tenantId)
-      .then((resp) => {
-        if (cancelled) return;
-        // Until the backend gains ?node_id=, filter client-side via evidence.
-        const filtered = (resp.data ?? []).filter((r) => {
-          const ev = (r.evidence as Record<string, unknown> | undefined) ?? {};
-          return ev.node_id === nodeId || !ev.node_id;
-        });
-        setRecs(filtered);
-      })
-      .catch(() => {
-        if (!cancelled) setRecs([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, nodeId, tenantId]);
-
-  const breakdown = useMemo(() => {
-    if (!health || !health.components) return [];
-    const c = health.components as Record<string, unknown>;
-    const b = (c.breakdown ?? c) as Record<string, unknown>;
-    return Object.entries(b)
-      .filter(([, v]) => typeof v === 'number')
-      .map(([k, v]) => ({ key: k, penalty: v as number }))
-      .sort((a, b) => a.penalty - b.penalty)
-      .slice(0, 5);
-  }, [health]);
-
-  return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <Panel padding="md" eyebrow="AI · NODE HEALTH" title="Top contributing signals">
-        {breakdown.length === 0 ? (
-          <p className="text-sm text-text-muted">No predictive signals yet — keep telemetry flowing.</p>
-        ) : (
-          <ul className="flex flex-col gap-1">
-            {breakdown.map((row) => (
-              <li
-                key={row.key}
-                className="flex items-center justify-between rounded-md border border-border-subtle bg-surface px-3 py-2 text-sm"
-              >
-                <span className="text-text-secondary">{row.key}</span>
-                <span className="font-mono text-xs tabular-nums text-state-critical">
-                  {row.penalty.toFixed(1)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Panel>
-
-      <Panel padding="md" eyebrow="POSTURE" title="Recommendations for this node">
-        {loading && <Loader label="Loading…" />}
-        {!loading && recs.length === 0 && (
-          <p className="text-sm text-text-muted">No open recommendations matched this node.</p>
-        )}
-        <ul className="flex flex-col gap-2">
-          {recs.map((r) => (
-            <li key={r.title} className="rounded-md border border-border-subtle bg-surface px-3 py-2">
-              <p className="text-sm font-semibold text-foreground">{r.title}</p>
-              <p className="text-xs text-text-secondary">{r.rationale}</p>
-            </li>
-          ))}
-        </ul>
-      </Panel>
-    </div>
-  );
 }
 
 function SettingsTab({

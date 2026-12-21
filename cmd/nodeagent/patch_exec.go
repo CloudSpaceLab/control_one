@@ -6,14 +6,20 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/CloudSpaceLab/control_one/internal/api"
+	"github.com/CloudSpaceLab/control_one/internal/offlineapt"
+	"github.com/CloudSpaceLab/control_one/internal/onlineapt"
+	"github.com/CloudSpaceLab/control_one/internal/patchsupport"
 )
 
 // Patch job type strings — duplicated agent-side so the dispatcher can
@@ -28,18 +34,23 @@ const (
 // patchActionDetail mirrors the server-side patchJobPayload. The id fields
 // drive heartbeat correlation; ProxyURL / StagedRepoPath are mode-specific.
 type patchActionDetail struct {
-	NodePatchStateID string   `json:"node_patch_state_id"`
-	NodeID           string   `json:"node_id"`
-	DeploymentID     string   `json:"deployment_id"`
-	Mode             string   `json:"mode"`
-	PackageAllowlist []string `json:"package_allowlist,omitempty"`
-	PackageDenylist  []string `json:"package_denylist,omitempty"`
-	PostPatchRescan  bool     `json:"post_patch_rescan,omitempty"`
+	OnlinePlan                 *patchsupport.OnlinePlan     `json:"online_plan,omitempty"`
+	PublishedOfflinePlanSHA256 string                       `json:"published_offline_plan_sha256,omitempty"`
+	OfflineContent             *patchsupport.OfflineContent `json:"offline_content,omitempty"`
+	Window                     *patchsupport.Window         `json:"patch_window,omitempty"`
+	Runtime                    *patchsupport.Runtime        `json:"patch_runtime,omitempty"`
+	NodePatchStateID           string                       `json:"node_patch_state_id"`
+	NodeID                     string                       `json:"node_id"`
+	DeploymentID               string                       `json:"deployment_id"`
+	Mode                       string                       `json:"mode"`
+	PackageAllowlist           []string                     `json:"package_allowlist,omitempty"`
+	PackageDenylist            []string                     `json:"package_denylist,omitempty"`
+	PostPatchRescan            bool                         `json:"post_patch_rescan,omitempty"`
 
 	// Proxy mode.
 	ProxyURL string `json:"proxy_url,omitempty"`
 
-	// Airgapped mode — pre-staged repository sources file.
+	// Legacy path is not accepted as offline content authorization.
 	StagedRepoPath string `json:"staged_repo_path,omitempty"`
 }
 
@@ -60,6 +71,23 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 		return
 	}
 	jobType, jobID := parts[0], parts[1]
+	if isPatchDeploymentAction(jobType) {
+		if agentPatchJournal == nil {
+			log.Error("patch execution refused: durable journal unavailable")
+			return
+		}
+		reserved, err := agentPatchJournal.reserve(jobID, jobType)
+		if err != nil || !reserved {
+			if err != nil {
+				log.Error("patch reservation failed", zap.Error(err))
+			}
+			return
+		}
+		// Serialize all package-changing jobs on this node, including different
+		// deployments delivered by overlapping heartbeats.
+		patchExecutionMu.Lock()
+		defer patchExecutionMu.Unlock()
+	}
 
 	detail, err := fetchPatchJobDetail(ctx, client, jobID)
 	if err != nil {
@@ -71,6 +99,12 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 			Error:  fmt.Sprintf("fetch job detail: %v", err),
 		})
 		return
+	}
+	if isPatchDeploymentAction(jobType) {
+		if err := validatePatchDispatchIdentity(jobType, detail, patchAgentNodeID); err != nil {
+			enqueueCompletedAction(completedAction{Action: jobType, JobID: jobID, Status: "failed", Error: err.Error()})
+			return
+		}
 	}
 
 	// Inventory scan — read-only, separate code path.
@@ -100,8 +134,31 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 		})
 		return
 	}
+	actualRuntime := detectedPatchRuntime()
+	if actualRuntime.OnlinePlanVersion == 1 && detail.Mode != "airgapped" && detail.OnlinePlan == nil {
+		enqueueCompletedAction(completedAction{Action: jobType, JobID: jobID, Status: "failed", Error: "exact online plan required; prepare and approve a new request"})
+		return
+	}
+	if err := detail.Window.Validate(time.Now().UTC()); err != nil {
+		enqueueCompletedAction(completedAction{Action: jobType, JobID: jobID, Status: "failed", Error: err.Error()})
+		return
+	}
+	if detail.Runtime != nil && *detail.Runtime != actualRuntime {
+		enqueueCompletedAction(completedAction{Action: jobType, JobID: jobID, Status: "failed", Error: "patch runtime changed since approval; create a new reviewed request"})
+		return
+	}
 
 	cmdName, args, env, label, ok := patchCommandForJob(effectiveJobType, detail)
+	online := detail.OnlinePlan != nil
+	offline := effectiveJobType == patchJobAirgapped
+	if online {
+		ok = actualRuntime.OnlinePlanVersion == 1
+		label = "approved exact acquired APT plan"
+	}
+	if offline {
+		ok = actualRuntime.Validate("airgapped") == nil && patchOfflineRoot != ""
+		label = "approved signed local APT plan"
+	}
 	if !ok {
 		log.Warn("no patch command for platform / mode",
 			zap.String("os", runtime.GOOS),
@@ -129,7 +186,33 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 	if len(env) > 0 {
 		cmd.Env = append(cmd.Environ(), env...)
 	}
-	output, runErr := cmd.CombinedOutput()
+	beforeHealth := collectPatchHealth()
+	if err := detail.Window.Validate(time.Now().UTC()); err != nil {
+		enqueueCompletedAction(completedAction{Action: jobType, JobID: jobID, Status: "failed", Error: err.Error()})
+		return
+	}
+	var output []byte
+	var runErr error
+	if offline {
+		if detail.PublishedOfflinePlanSHA256 != "" {
+			output, runErr = offlineapt.InstallPublished(execCtx, patchOfflineRoot, *detail.OfflineContent, detail.PublishedOfflinePlanSHA256)
+		} else {
+			output, runErr = offlineapt.Install(execCtx, patchOfflineRoot, *detail.OfflineContent)
+		}
+	} else if online {
+		if err := validateOnlineTransport(execCtx, client, detail.NodeID, detail.Mode, detail.OnlinePlan.TransportContext, detail.ProxyURL, jobID, detail.OnlinePlan.SHA256); err != nil {
+			runErr = err
+		} else {
+			binary, err := os.Executable()
+			if err != nil {
+				runErr = err
+			} else {
+				output, runErr = onlineapt.Install(execCtx, onlineapt.Spec{}, *detail.OnlinePlan, binary, detail.Window, onlineapt.Authorization{ConfigPath: patchOnlineConfigPath, JobID: jobID})
+			}
+		}
+	} else {
+		output, runErr = cmd.CombinedOutput()
+	}
 	logTail := tailString(string(output), 4096)
 
 	if runErr != nil {
@@ -151,6 +234,9 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 	}
 
 	pkgs := countUpgradedPackages(string(output))
+	health := collectPatchHealth()
+	health.ActiveServices = beforeHealth.ActiveServices
+	health.ServicesComplete = health.ServicesComplete && beforeHealth.ServicesComplete
 	log.Info("patch deployment succeeded",
 		zap.String("job_id", jobID),
 		zap.Int("packages_upgraded", pkgs),
@@ -163,6 +249,7 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 			"packages_upgraded": pkgs,
 			"log_tail":          logTail,
 			"post_patch_rescan": detail.PostPatchRescan,
+			"patch_health":      health,
 		},
 	})
 }
@@ -177,40 +264,30 @@ func executePatchAction(ctx context.Context, client *api.Client, log *zap.Logger
 //
 //	detail.ProxyURL so apt/dnf route through the managed Squid.
 //
-// Airgapped — apt-get only: -o Dir::Etc::SourceList=<staged> reads from a
-//
-//	pre-staged repo file dropped on the node by the bundle. Other
-//	OSes are not supported in this mode (operators must use proxy).
+// Airgapped remains blocked. File-only refresh/simulation qualification lives
+// in internal/offlineapt; no installation path is exposed yet.
 func patchCommandForJob(jobType string, detail patchActionDetail) (cmd string, args []string, env []string, label string, ok bool) {
+	mode, known := map[string]string{patchJobDirect: "direct", patchJobProxy: "proxy", patchJobAirgapped: "airgapped"}[jobType]
+	if !known || detectedPatchRuntime().Validate(mode) != nil {
+		return "", nil, nil, "", false
+	}
+	if detail.OfflineContent.Validate(mode, detail.PackageAllowlist, detail.PackageDenylist) != nil {
+		return "", nil, nil, "", false
+	}
 	switch jobType {
 	case patchJobAirgapped:
-		// Airgapped is Linux/apt only for this iteration. dnf/yum airgapped
-		// flows can be added later by extending this branch.
-		if runtime.GOOS != "linux" {
-			return "", nil, nil, "", false
-		}
-		if _, err := exec.LookPath("apt-get"); err != nil {
-			return "", nil, nil, "", false
-		}
-		staged := detail.StagedRepoPath
-		if strings.TrimSpace(staged) == "" {
-			return "", nil, nil, "", false
-		}
-		if allowlist := normalizePatchPackageList(detail.PackageAllowlist); len(allowlist) > 0 {
-			return "/bin/sh", []string{"-c", fmt.Sprintf(
-				"apt-get -o Dir::Etc::SourceList=%s update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::SourceList=%s -y -qq -o Dpkg::Options::=--force-confold install --only-upgrade %s",
-				staged, staged, shellQuoteArgs(allowlist),
-			)}, nil, "apt-get airgapped allowlist (staged: " + staged + ")", true
-		}
-		return "/bin/sh", []string{"-c", fmt.Sprintf(
-			"apt-get -o Dir::Etc::SourceList=%s update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::SourceList=%s -y -qq -o Dpkg::Options::=--force-confold upgrade",
-			staged, staged,
-		)}, nil, "apt-get airgapped (staged: " + staged + ")", true
+		// Never retain an unsafe fallback implementation behind the gate.
+		// internal/offlineapt is read-only qualification work; installation
+		// stays unavailable until the complete signed local path qualifies.
+		return "", nil, nil, "", false
 
 	case patchJobProxy:
 		// Proxy mode: pass HTTP_PROXY/HTTPS_PROXY env to the package manager.
-		// Falls back to direct if no proxy URL (server side should reject this).
+		// Missing or malformed proxy identity is rejected.
 		if detail.ProxyURL == "" {
+			return "", nil, nil, "", false
+		}
+		if patchsupport.ProxyURL(detail.ProxyURL) != nil {
 			return "", nil, nil, "", false
 		}
 		envProxy := []string{
@@ -218,26 +295,34 @@ func patchCommandForJob(jobType string, detail patchActionDetail) (cmd string, a
 			"https_proxy=" + detail.ProxyURL,
 			"HTTP_PROXY=" + detail.ProxyURL,
 			"HTTPS_PROXY=" + detail.ProxyURL,
+			"no_proxy=",
+			"NO_PROXY=",
 		}
 		// Reuse the direct command tables but with proxy env injected.
 		base, baseArgs, _, baseLabel, baseOK := patchCommandForJob(patchJobDirect, detail)
 		if !baseOK {
 			return "", nil, nil, "", false
 		}
+		if base == "/bin/sh" {
+			options := "apt-get -o Acquire::http::Proxy=" + shellQuoteArgs([]string{detail.ProxyURL}) + " -o Acquire::https::Proxy=" + shellQuoteArgs([]string{detail.ProxyURL})
+			baseArgs[1] = strings.ReplaceAll(baseArgs[1], "apt-get", options)
+		} else if base == "dnf" || base == "yum" {
+			baseArgs = append([]string{"--setopt=proxy=" + detail.ProxyURL}, baseArgs...)
+		}
 		return base, baseArgs, envProxy, baseLabel + " (via proxy " + detail.ProxyURL + ")", true
 
-	default: // patchJobDirect or anything else falls back to direct.
+	default: // patchJobDirect; unknown actions were rejected above.
 		allowlist := normalizePatchPackageList(detail.PackageAllowlist)
 		switch runtime.GOOS {
 		case "linux":
 			if _, err := exec.LookPath("apt-get"); err == nil {
 				if len(allowlist) > 0 {
 					return "/bin/sh", []string{"-c",
-						"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Options::=--force-confold install --only-upgrade " + shellQuoteArgs(allowlist),
+						"apt-get -o APT::Update::Error-Mode=any update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Options::=--force-confold install --only-upgrade " + shellQuoteArgs(allowlist),
 					}, nil, "apt-get update + install --only-upgrade allowlist", true
 				}
 				return "/bin/sh", []string{"-c",
-					"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Options::=--force-confold upgrade",
+					"apt-get -o APT::Update::Error-Mode=any update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Options::=--force-confold upgrade",
 				}, nil, "apt-get update + upgrade", true
 			}
 			if _, err := exec.LookPath("dnf"); err == nil {
@@ -274,6 +359,27 @@ func patchCommandForJob(jobType string, detail patchActionDetail) (cmd string, a
 }
 
 func validatePatchPackagePolicy(detail patchActionDetail) error {
+	if detail.OnlinePlan != nil {
+		p := detail.OnlinePlan
+		allow := normalizePatchPackageList(detail.PackageAllowlist)
+		sort.Strings(allow)
+		if p.Validate(time.Now().UTC()) != nil || p.NodeID != detail.NodeID || p.Mode != detail.Mode || p.ProxyURL != detail.ProxyURL || !reflect.DeepEqual(p.Requested, allow) || len(detail.PackageDenylist) > 0 || detail.OfflineContent != nil || !detail.PostPatchRescan {
+			return fmt.Errorf("exact online plan does not match target, mode, scope, transport, expiry or verification policy")
+		}
+	}
+
+	if detail.Mode == "airgapped" && !detail.PostPatchRescan {
+		return fmt.Errorf("offline patch installation requires fresh inventory after execution")
+	}
+	if err := detail.OfflineContent.ValidateInstallation(detail.Mode, detail.PackageAllowlist, detail.PackageDenylist); err != nil {
+		return err
+	}
+	if detail.Mode == "airgapped" && detail.OfflineContent == nil {
+		return fmt.Errorf("approved offline content identity required")
+	}
+	if err := detail.OfflineContent.Validate(detail.Mode, detail.PackageAllowlist, detail.PackageDenylist); err != nil {
+		return err
+	}
 	allowlist := normalizePatchPackageList(detail.PackageAllowlist)
 	denylist := normalizePatchPackageList(detail.PackageDenylist)
 	for _, allow := range allowlist {
@@ -440,6 +546,7 @@ func countUpgradedPackages(out string) int {
 }
 
 func parseAptUpgradedCount(out string) int {
+	unpackedUpgrades := map[string]struct{}{}
 	for _, line := range strings.Split(out, "\n") {
 		// Format: "5 upgraded, 0 newly installed, 0 to remove and 1 not upgraded."
 		if idx := strings.Index(line, " upgraded,"); idx > 0 {
@@ -449,8 +556,17 @@ func parseAptUpgradedCount(out string) int {
 				return n
 			}
 		}
+		// apt-get -qq suppresses the summary but dpkg still reports replacements.
+		// A fresh install has no "over (old-version)" suffix and is not an upgrade.
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Unpacking ") && strings.Contains(line, " over (") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				unpackedUpgrades[fields[1]] = struct{}{}
+			}
+		}
 	}
-	return 0
+	return len(unpackedUpgrades)
 }
 
 func parseDnfUpgradedCount(out string) int {
@@ -511,6 +627,9 @@ func fetchPatchJobDetail(ctx context.Context, client *api.Client, jobID string) 
 		return detail, fmt.Errorf("get job %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var envelope struct {
+		ID      string          `json:"id"`
+		Type    string          `json:"type"`
+		Status  string          `json:"status"`
 		Payload json.RawMessage `json:"payload"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
@@ -519,8 +638,27 @@ func fetchPatchJobDetail(ctx context.Context, client *api.Client, jobID string) 
 	if len(envelope.Payload) == 0 {
 		return detail, fmt.Errorf("job has empty payload")
 	}
+	if envelope.ID != jobID || envelope.Status == "cancelled" || envelope.Status == "failed" || envelope.Status == "succeeded" {
+		return detail, fmt.Errorf("patch job identity or execution status invalid")
+	}
 	if err := json.Unmarshal(envelope.Payload, &detail); err != nil {
 		return detail, fmt.Errorf("decode patch payload: %w", err)
 	}
+	if isPatchDeploymentAction(envelope.Type) {
+		expectedMode := map[string]string{patchJobDirect: "direct", patchJobProxy: "proxy", patchJobAirgapped: "airgapped"}[envelope.Type]
+		if detail.Mode != expectedMode {
+			return detail, fmt.Errorf("patch job type and mode mismatch")
+		}
+	} else if envelope.Type != patchJobInventory {
+		return detail, fmt.Errorf("unexpected patch job type")
+	}
 	return detail, nil
+}
+
+func validatePatchDispatchIdentity(action string, detail patchActionDetail, nodeID string) error {
+	expectedMode := map[string]string{patchJobDirect: "direct", patchJobProxy: "proxy", patchJobAirgapped: "airgapped"}[action]
+	if nodeID == "" || detail.NodeID != nodeID || detail.NodePatchStateID == "" || detail.DeploymentID == "" || expectedMode == "" || detail.Mode != expectedMode {
+		return fmt.Errorf("patch dispatch does not match this node, action, or execution identity")
+	}
+	return nil
 }

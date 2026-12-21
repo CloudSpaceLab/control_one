@@ -68,6 +68,7 @@ type UpdateAlertWorkflowParams struct {
 // the existing alert — callers treat this as idempotent.
 var ErrAlertDeduped = errors.New("alert deduplicated")
 var ErrAlertRenotificationDue = errors.New("alert renotification due")
+var ErrAlertReviewConflict = errors.New("alert or disposition changed; refresh before continuing")
 
 func (s *Store) CreateAlert(ctx context.Context, p CreateAlertParams) (*Alert, error) {
 	if s.db == nil {
@@ -227,7 +228,7 @@ func (s *Store) updateOpenAlertOccurrence(ctx context.Context, existing *Alert, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err = s.db.ExecContext(ctx, `UPDATE alerts SET context=$1, severity=$2, summary=COALESCE(NULLIF($3,''),summary) WHERE id=$4`, ctxJSON, nonEmptyString(p.Severity, existing.Severity), p.Summary, existing.ID); err != nil {
+	if _, err = s.db.ExecContext(ctx, `UPDATE alerts SET context=coalesce(context,'{}'::jsonb) || ($1::jsonb - ARRAY['disposition','disposition_history','supervisor_review','analyst_notes','assigned_to']), severity=$2, summary=COALESCE(NULLIF($3,''),summary) WHERE id=$4`, ctxJSON, nonEmptyString(p.Severity, existing.Severity), p.Summary, existing.ID); err != nil {
 		return nil, fmt.Errorf("update alert occurrence: %w", err)
 	}
 	updated, err := s.GetAlert(ctx, existing.ID)
@@ -459,6 +460,15 @@ func (s *Store) ListAlerts(ctx context.Context, f AlertFilter, limit, offset int
 		sortCol = "state"
 	case "opened_at":
 		sortCol = "opened_at"
+	case "last_seen_at":
+		// Activity timestamps are written in UTC RFC3339Nano. Pad the
+		// fractional seconds for chronological ordering without casting
+		// untrusted or legacy JSON values to a PostgreSQL timestamp.
+		sortCol = `CASE WHEN context->>'last_seen_at' ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+            THEN left(context->>'last_seen_at', 19) || '.' ||
+                rpad(split_part(trim(trailing 'Z' from context->>'last_seen_at'), '.', 2), 9, '0')
+            ELSE to_char(opened_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '000'
+            END`
 	}
 	order := "DESC"
 	if strings.EqualFold(strings.TrimSpace(f.SortOrder), "asc") {
@@ -466,6 +476,9 @@ func (s *Store) ListAlerts(ctx context.Context, f AlertFilter, limit, offset int
 	}
 	args = append(args, limit, offset)
 	orderBy := fmt.Sprintf(`%s %s`, sortCol, order)
+	if strings.EqualFold(strings.TrimSpace(f.SortBy), "last_seen_at") {
+		orderBy += ", opened_at DESC, id DESC"
+	}
 	if f.IncludeUnresolved {
 		orderBy = `CASE WHEN state IN ('open', 'acked') THEN 0 ELSE 1 END, ` + orderBy
 	}
@@ -498,15 +511,33 @@ func (s *Store) AckAlert(ctx context.Context, id uuid.UUID, by uuid.UUID) error 
 	return err
 }
 
-func (s *Store) ResolveAlert(ctx context.Context, id uuid.UUID, by uuid.UUID) error {
+func (s *Store) ApproveAlert(ctx context.Context, id, by uuid.UUID, disposition map[string]any) error {
 	if s.db == nil {
 		return errors.New("store database not initialized")
 	}
-	var byArg any
-	if by != uuid.Nil {
-		byArg = by
+	expected, err := json.Marshal(disposition)
+	if err != nil {
+		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE alerts SET state = 'resolved', resolved_at = NOW(), resolved_by = $1 WHERE id = $2 AND state != 'resolved'`, byArg, id)
+	result, err := s.db.ExecContext(ctx, `
+        UPDATE alerts SET state = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN state ELSE 'resolved' END,
+           resolved_at = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN NULL ELSE NOW() END,
+           resolved_by = CASE WHEN $3::jsonb->>'value' = 'true_positive' THEN NULL ELSE $2::uuid END,
+           context = jsonb_set(context, '{supervisor_review}',
+               jsonb_build_object('approved_by', $2::uuid, 'approved_at', NOW()))
+         WHERE id = $1 AND state IN ('open','acked')
+           AND context->'disposition' = $3::jsonb
+           AND NOT (coalesce(context, '{}'::jsonb) ? 'supervisor_review')
+           AND nullif(context->'disposition'->>'updated_by', '') IS NOT NULL
+           AND context->'disposition'->>'updated_by' <> ($2::uuid)::text
+    `, id, by, expected)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrAlertReviewConflict
+	}
 	return err
 }
 
@@ -518,7 +549,12 @@ func (s *Store) ReopenAlert(ctx context.Context, id uuid.UUID) error {
 		UPDATE alerts
 		   SET state = CASE WHEN acked_at IS NULL THEN 'open' ELSE 'acked' END,
 		       resolved_at = NULL,
-		       resolved_by = NULL
+		       resolved_by = NULL,
+           context = CASE WHEN jsonb_typeof(context->'supervisor_review') = 'object'
+             THEN jsonb_set(context - ARRAY['disposition','supervisor_review'], '{supervisor_review_history}',
+               CASE WHEN jsonb_typeof(context->'supervisor_review_history') = 'array'
+                 THEN context->'supervisor_review_history' ELSE '[]'::jsonb END || jsonb_build_array(context->'supervisor_review'))
+             ELSE context - ARRAY['disposition','supervisor_review'] END
 		 WHERE id = $1 AND state = 'resolved'
 	`, id)
 	return err
@@ -532,24 +568,13 @@ func (s *Store) UpdateAlertDisposition(ctx context.Context, id uuid.UUID, p Upda
 	if disposition == "" {
 		return nil, errors.New("disposition is required")
 	}
-	alert, err := s.GetAlert(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if alert == nil {
-		return nil, sql.ErrNoRows
-	}
 	at := p.At.UTC()
 	if at.IsZero() {
 		at = s.clock().UTC()
 	}
-	contextMap := alert.Context
-	if contextMap == nil {
-		contextMap = map[string]any{}
-	}
 	entry := map[string]any{
 		"value":      disposition,
-		"updated_at": at.Format(time.RFC3339),
+		"updated_at": at.Format(time.RFC3339Nano),
 	}
 	if reason := strings.TrimSpace(p.Reason); reason != "" {
 		entry["reason"] = reason
@@ -560,29 +585,32 @@ func (s *Store) UpdateAlertDisposition(ctx context.Context, id uuid.UUID, p Upda
 	if p.SuppressUntil != nil && !p.SuppressUntil.IsZero() {
 		entry["suppress_until"] = p.SuppressUntil.UTC().Format(time.RFC3339)
 	}
-	contextMap["disposition"] = entry
-	contextMap["disposition_history"] = appendJSONHistory(contextMap["disposition_history"], entry)
-	ctxJSON, err := marshalJSONBMap(contextMap)
+	encoded, err := json.Marshal(entry)
 	if err != nil {
 		return nil, err
 	}
-	state := alertStateForDisposition(disposition, alert.State)
-	var byArg any
-	if p.By != uuid.Nil {
-		byArg = p.By
-	}
-	_, err = s.db.ExecContext(ctx, `
-		UPDATE alerts
-		   SET context = $1,
-		       state = $2,
-		       acked_at = CASE WHEN $2 = 'acked' AND acked_at IS NULL THEN $3 ELSE acked_at END,
-		       acked_by = CASE WHEN $2 = 'acked' AND acked_by IS NULL THEN $4::uuid ELSE acked_by END,
-		       resolved_at = CASE WHEN $2 = 'resolved' THEN COALESCE(resolved_at, $3) ELSE resolved_at END,
-		       resolved_by = CASE WHEN $2 = 'resolved' THEN COALESCE(resolved_by, $4::uuid) ELSE resolved_by END
-		 WHERE id = $5
-	`, ctxJSON, state, at, byArg, id)
+	result, err := s.db.ExecContext(ctx, `
+        UPDATE alerts
+           SET context = jsonb_set(
+               jsonb_set(CASE WHEN jsonb_typeof(context->'supervisor_review') = 'object'
+                 THEN jsonb_set(coalesce(context, '{}'::jsonb) - 'supervisor_review', '{supervisor_review_history}',
+                   CASE WHEN jsonb_typeof(context->'supervisor_review_history') = 'array'
+                     THEN context->'supervisor_review_history' ELSE '[]'::jsonb END || jsonb_build_array(context->'supervisor_review'))
+                 ELSE coalesce(context, '{}'::jsonb) - 'supervisor_review' END, '{disposition}', $1::jsonb),
+               '{disposition_history}',
+               CASE WHEN jsonb_typeof(context->'disposition_history') = 'array'
+                    THEN context->'disposition_history' ELSE '[]'::jsonb END || jsonb_build_array($1::jsonb))
+         WHERE id = $2 AND state IN ('open','acked')
+    `, encoded, id)
 	if err != nil {
 		return nil, fmt.Errorf("update alert disposition: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, ErrAlertReviewConflict
 	}
 	return s.GetAlert(ctx, id)
 }
@@ -592,10 +620,7 @@ func (s *Store) UpdateAlertWorkflow(ctx context.Context, id uuid.UUID, p UpdateA
 	if err != nil || alert == nil {
 		return alert, err
 	}
-	values := alert.Context
-	if values == nil {
-		values = map[string]any{}
-	}
+	values := map[string]any{}
 	if assigned := strings.TrimSpace(p.AssignedTo); assigned != "" {
 		values["assigned_to"] = assigned
 	}
@@ -608,30 +633,16 @@ func (s *Store) UpdateAlertWorkflow(ctx context.Context, id uuid.UUID, p UpdateA
 		if p.By != uuid.Nil {
 			entry["created_by"] = p.By.String()
 		}
-		values["analyst_notes"] = appendJSONHistory(values["analyst_notes"], entry)
+		values["analyst_notes"] = appendJSONHistory(alert.Context["analyst_notes"], entry)
 	}
 	encoded, err := marshalJSONBMap(values)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = s.db.ExecContext(ctx, `UPDATE alerts SET context=$1 WHERE id=$2`, encoded, id); err != nil {
+	if _, err = s.db.ExecContext(ctx, `UPDATE alerts SET context=coalesce(context,'{}'::jsonb) || $1::jsonb WHERE id=$2`, encoded, id); err != nil {
 		return nil, fmt.Errorf("update alert workflow: %w", err)
 	}
 	return s.GetAlert(ctx, id)
-}
-
-func alertStateForDisposition(disposition, current string) string {
-	switch strings.ToLower(strings.TrimSpace(disposition)) {
-	case "true_positive":
-		if strings.EqualFold(strings.TrimSpace(current), "resolved") {
-			return "resolved"
-		}
-		return "acked"
-	case "false_positive", "benign_positive", "accepted_risk", "suppressed", "resolved":
-		return "resolved"
-	default:
-		return nonEmptyString(current, "open")
-	}
 }
 
 func appendJSONHistory(existing any, entry map[string]any) []any {

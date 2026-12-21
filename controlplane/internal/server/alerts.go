@@ -126,7 +126,8 @@ type alertCaseRequest struct {
 }
 
 type alertReviewRequest struct {
-	Action string `json:"action"`
+	Action               string `json:"action"`
+	DispositionUpdatedAt string `json:"disposition_updated_at,omitempty"`
 }
 
 type alertCaseAttacher interface {
@@ -193,6 +194,8 @@ func (s *Server) handleAlertSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, newAlertResponse(*a))
+	case "forensic-review":
+		s.handleAlertForensicReview(w, r, id)
 	case "ack":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -225,12 +228,7 @@ func (s *Server) handleAlertSubroutes(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.requireAlertTenantAccess(w, r, principal, id, roleOperator, roleAdmin); !ok {
 			return
 		}
-		userID := s.userIDForPrincipalCtx(r.Context(), principal)
-		if err := s.store.ResolveAlert(r.Context(), id, userID); err != nil {
-			http.Error(w, fmt.Sprintf("resolve failed: %v", err), http.StatusBadRequest)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+		http.Error(w, "Record a disposition and submit it for supervisor approval.", http.StatusConflict)
 	case "disposition":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -292,6 +290,10 @@ func (s *Server) handleAlertSubroutes(w http.ResponseWriter, r *http.Request) {
 				http.NotFound(w, r)
 				return
 			}
+			if errors.Is(err, storage.ErrAlertReviewConflict) {
+				http.Error(w, "Reopen this alert before changing its disposition.", http.StatusConflict)
+				return
+			}
 			http.Error(w, fmt.Sprintf("update disposition failed: %v", err), http.StatusBadRequest)
 			return
 		}
@@ -332,8 +334,22 @@ func (s *Server) handleAlertSubroutes(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "recorded disposition and evidence reason are required before approval", http.StatusBadRequest)
 				return
 			}
-			if err := s.store.ResolveAlert(r.Context(), id, userID); err != nil {
-				http.Error(w, fmt.Sprintf("approve close failed: %v", err), http.StatusBadRequest)
+			author, _ := uuid.Parse(detailsString(disposition, "updated_by", ""))
+			if userID == uuid.Nil || author == uuid.Nil || userID == author {
+				http.Error(w, "A different signed-in supervisor must approve the analyst disposition.", http.StatusForbidden)
+				return
+			}
+			if alert.State == "resolved" || alert.Context["supervisor_review"] != nil || req.DispositionUpdatedAt != detailsString(disposition, "updated_at", "") {
+				http.Error(w, "The alert or disposition changed. Refresh and review the current evidence.", http.StatusConflict)
+				return
+			}
+			if err := s.store.ApproveAlert(r.Context(), id, userID, disposition); err != nil {
+				if errors.Is(err, storage.ErrAlertReviewConflict) {
+					http.Error(w, err.Error(), http.StatusConflict)
+				} else {
+					s.logger.Error("approve alert", zap.Error(err))
+					http.Error(w, "Could not approve alert.", http.StatusInternalServerError)
+				}
 				return
 			}
 			s.recordAudit(r.Context(), principal, alert.TenantID, "alert.review_approved", "alert", alert.ID.String(), map[string]any{"action": action})
@@ -658,6 +674,9 @@ func (s *Server) handleCreateAlert(w http.ResponseWriter, r *http.Request, princ
 			return
 		}
 		params.NodeID = &id
+	}
+	for _, key := range []string{"disposition", "disposition_history", "supervisor_review"} {
+		delete(params.Context, key)
 	}
 	alert, err := s.createAlert(r.Context(), params)
 	if err != nil {
