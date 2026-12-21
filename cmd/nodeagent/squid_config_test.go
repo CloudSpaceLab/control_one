@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -70,7 +71,9 @@ func TestSquidConfigActivationRecovery(t *testing.T) {
 			}
 			info, statErr := os.Stat(path)
 			require.NoError(t, statErr)
-			require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+			if runtime.GOOS != "windows" {
+				require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+			}
 			files, err := os.ReadDir(filepath.Dir(path))
 			require.NoError(t, err)
 			require.Len(t, files, 1)

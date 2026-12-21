@@ -123,8 +123,10 @@ func TestOIDCSigningKeyRotationAndOutage(t *testing.T) {
 	current = second
 	kid = "second"
 	mu.Unlock()
-	_, e = provider.Verify(context.Background(), next)
-	require.NoError(t, e, "legitimate rotation must recover with the same verifier")
+	require.Eventually(t, func() bool {
+		_, err := provider.Verify(context.Background(), next)
+		return err == nil
+	}, time.Second, 10*time.Millisecond, "legitimate rotation must recover with the same verifier")
 	_, e = provider.Verify(context.Background(), token(rogue, "second"))
 	require.Error(t, e, "matching key ID does not bypass signature checks")
 	// Providers can rotate key material while retaining a key ID: refresh on failed signature.

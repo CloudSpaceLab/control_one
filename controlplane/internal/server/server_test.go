@@ -47,6 +47,7 @@ func TestPingEndpointAuthentication(t *testing.T) {
 	}
 
 	srv := New(logger, cfg, nil, nil)
+	attachTestIdentityStore(srv, &fakeStore{})
 	handler := srv.Handler()
 
 	t.Run("unauthenticated requests are rejected", func(t *testing.T) {
@@ -1956,6 +1957,11 @@ func TestComplianceEvaluateEndpoint(t *testing.T) {
 
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
+}
+
+func attachTestIdentityStore(srv *Server, store *fakeStore) {
+	srv.authMW = auth.NewMiddleware(srv.logger, srv.cfg.TLS.RequireClientTLS, srv.cfg.Auth, store)
+	srv.http.Handler = loggingMiddleware(srv.logger, requestIDMiddleware(srv.authMW.Wrap(notificationPathGuard(srv.baseRouter))))
 }
 
 func authWithTokens(defaultRole string, tokens ...string) config.AuthConfig {

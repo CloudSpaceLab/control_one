@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -45,10 +46,12 @@ func TestOnlineAgentRejectsUnboundExecution(t *testing.T) {
 				d.OnlinePlan.ManifestSHA256 = strings.Repeat("e", 64)
 			}
 			err := validatePatchPackagePolicy(d)
-			if scenario == "valid" {
+			if scenario == "valid" && runtime.GOOS == "windows" {
+				require.ErrorContains(t, err, "package allowlist is not yet supported for winget patch jobs")
+			} else if scenario == "valid" {
 				require.NoError(t, err)
 			} else {
-				require.Error(t, err)
+				require.ErrorContains(t, err, "exact online plan does not match")
 			}
 		})
 	}

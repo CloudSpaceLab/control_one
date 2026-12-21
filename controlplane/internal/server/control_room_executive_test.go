@@ -39,6 +39,7 @@ func controlRoomExecutiveHarness(t *testing.T, role, token string) (*Server, *fa
 	// preserves the production route/auth stack without background readers.
 	srv := New(logger, cfg, nil, &stubQueue{})
 	srv.store = store
+	attachTestIdentityStore(srv, store)
 	return srv, store
 }
 
