@@ -17,6 +17,8 @@ import (
 
 	"github.com/CloudSpaceLab/control_one/internal/api"
 	"github.com/CloudSpaceLab/control_one/internal/connectordiscovery"
+	"github.com/CloudSpaceLab/control_one/internal/packageinventory"
+	"github.com/CloudSpaceLab/control_one/internal/patchsupport"
 )
 
 // heartbeatPayload is the body we POST to /api/v1/nodes/:id/heartbeat. Only
@@ -24,10 +26,14 @@ import (
 // fields are optional and gated by delta logic to avoid resending unchanged
 // data on every interval.
 type heartbeatPayload struct {
-	AgentVersion    string   `json:"agent_version"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	AgentReleaseSeq int      `json:"agent_release_seq,omitempty"`
-	RuntimeProfile  string   `json:"agent_runtime_profile,omitempty"`
+	PublishedOnlinePlan   *patchsupport.OnlinePlanReport    `json:"published_online_plan,omitempty"`
+	PublishedOfflinePlans *patchsupport.PublishedPlanReport `json:"published_offline_plans,omitempty"`
+	PatchRuntime          *patchsupport.Runtime             `json:"patch_runtime,omitempty"`
+	NetworkObservations   []agentNetworkObservation         `json:"network_observations,omitempty"`
+	AgentVersion          string                            `json:"agent_version"`
+	Capabilities          []string                          `json:"capabilities,omitempty"`
+	AgentReleaseSeq       int                               `json:"agent_release_seq,omitempty"`
+	RuntimeProfile        string                            `json:"agent_runtime_profile,omitempty"`
 
 	CollectorState   []collectorStateReport  `json:"collector_state,omitempty"`
 	CollectorBudget  []collectorBudgetReport `json:"collector_budget,omitempty"`
@@ -37,12 +43,15 @@ type heartbeatPayload struct {
 	// OSPackages is the full list and is only included when the hash changed,
 	// 24h have elapsed since the last full sync, or the server explicitly
 	// requested a full inventory on the previous response.
-	OSPackages     []PackageInfo   `json:"os_packages,omitempty"`
-	PackageHash    string          `json:"package_hash,omitempty"`
-	PackageCount   int             `json:"package_count,omitempty"`
-	KernelVersion  string          `json:"kernel_version,omitempty"`
-	OSVersion      string          `json:"os_version,omitempty"`
-	ServerPurposes []ServerPurpose `json:"server_purposes,omitempty"`
+	OSPackages       []PackageInfo                           `json:"os_packages,omitempty"`
+	PackageSnapshot  *packageinventory.Snapshot              `json:"package_snapshot,omitempty"`
+	UpdateCandidates []packageinventory.CandidateObservation `json:"update_candidates,omitempty"`
+	PatchHealth      *packageinventory.Health                `json:"patch_health,omitempty"`
+	PackageHash      string                                  `json:"package_hash,omitempty"`
+	PackageCount     int                                     `json:"package_count,omitempty"`
+	KernelVersion    string                                  `json:"kernel_version,omitempty"`
+	OSVersion        string                                  `json:"os_version,omitempty"`
+	ServerPurposes   []ServerPurpose                         `json:"server_purposes,omitempty"`
 
 	// Firewall snapshot — small, sent in full each heartbeat.
 	FirewallState *FirewallState `json:"firewall_state,omitempty"`
@@ -82,6 +91,7 @@ type heartbeatAckResponse struct {
 	ApprovedLogSources     []approvedConnectorLogSourceDTO       `json:"approved_log_sources,omitempty"`
 	PendingActions         []string                              `json:"pending_actions,omitempty"`
 	FullInventoryRequested bool                                  `json:"full_inventory_requested,omitempty"`
+	AcknowledgedPatchJobs  []string                              `json:"acknowledged_patch_jobs,omitempty"`
 }
 
 // FilterApplier is invoked once per heartbeat with the controlplane-issued
@@ -178,13 +188,18 @@ func runControlPlaneHeartbeat(ctx context.Context, client *api.Client, log *zap.
 // network blip should not clutter the operator console. The response body is
 // parsed only for informational logging.
 func sendHeartbeat(ctx context.Context, client *api.Client, log *zap.Logger, nodeID string, applyFilters FilterApplier, applyNetworkPolicy NetworkPolicyApplier, applyApprovedLogSources ApprovedLogSourcesApplier, selfUpdater SelfUpdater) error {
+	patchRuntime := detectedPatchRuntime()
 	payload := heartbeatPayload{
-		AgentVersion:     heartbeatAgentVersion(),
-		Capabilities:     heartbeatAgentCapabilities(),
-		RuntimeProfile:   heartbeatRuntimeProfile(),
-		CollectorState:   heartbeatCollectorState(),
-		CollectorBudget:  heartbeatCollectorBudgets(),
-		AgentSelfMetrics: collectAgentSelfMetrics(),
+		PublishedOfflinePlans: heartbeatPublishedOfflinePlan(ctx),
+		PublishedOnlinePlan:   heartbeatOnlinePlan(),
+		PatchRuntime:          &patchRuntime,
+		NetworkObservations:   heartbeatInterfaceObservations(),
+		AgentVersion:          heartbeatAgentVersion(),
+		Capabilities:          heartbeatAgentCapabilities(),
+		RuntimeProfile:        heartbeatRuntimeProfile(),
+		CollectorState:        heartbeatCollectorState(),
+		CollectorBudget:       heartbeatCollectorBudgets(),
+		AgentSelfMetrics:      collectAgentSelfMetrics(),
 	}
 	if selfUpdater != nil {
 		payload.AgentReleaseSeq = selfUpdater.CurrentReleaseSeq()
@@ -217,6 +232,11 @@ func sendHeartbeat(ctx context.Context, client *api.Client, log *zap.Logger, nod
 		// decided not to send a JSON body. Log and move on.
 		log.Debug("decode heartbeat ack", zap.Error(err))
 		return nil
+	}
+	if agentPatchJournal != nil && len(ack.AcknowledgedPatchJobs) > 0 {
+		if err := agentPatchJournal.acknowledge(ack.AcknowledgedPatchJobs); err != nil {
+			log.Error("persist patch acknowledgment failed", zap.Error(err))
+		}
 	}
 
 	if ack.Activated {
@@ -264,6 +284,10 @@ func sendHeartbeat(ctx context.Context, client *api.Client, log *zap.Logger, nod
 			// heartbeat, so we want the result available before this call
 			// returns. The actual exec lives in firewall_exec.go.
 			executeFirewallAction(ctx, client, log, action)
+		case strings.HasPrefix(action, patchsupport.PrepareOnlineJob+":"):
+			go executeOnlinePreparation(ctx, client, log, action)
+		case strings.HasPrefix(action, patchsupport.PrepareOfflineJob+":"):
+			go executeOfflinePreparation(ctx, client, log, action)
 		case strings.HasPrefix(action, "patch.deploy_direct:"),
 			strings.HasPrefix(action, "patch.deploy_proxy:"),
 			strings.HasPrefix(action, "patch.deploy_airgapped:"),
@@ -273,6 +297,7 @@ func sendHeartbeat(ctx context.Context, client *api.Client, log *zap.Logger, nod
 			go executePatchAction(ctx, client, log, action)
 		case strings.HasPrefix(action, "squid.install:"),
 			strings.HasPrefix(action, "squid.reconfigure:"),
+			strings.HasPrefix(action, "squid.remove:"),
 			strings.HasPrefix(action, "squid.configure_client:"):
 			// Squid actions are short-lived but still go async to avoid
 			// blocking the heartbeat path on slow apt-get installs.
@@ -308,6 +333,9 @@ func sendHeartbeat(ctx context.Context, client *api.Client, log *zap.Logger, nod
 		agentInventoryCache.mu.Lock()
 		agentInventoryCache.forceNext = true
 		agentInventoryCache.mu.Unlock()
+		heartbeatInventorySnapshot.mu.Lock()
+		heartbeatInventorySnapshot.data = inventorySnapshot{}
+		heartbeatInventorySnapshot.mu.Unlock()
 		log.Debug("server requested full inventory on next heartbeat")
 	}
 	return nil
@@ -340,6 +368,8 @@ func heartbeatAgentCapabilities() []string {
 // array is only sent when needed. Collection failures degrade silently —
 // missing fields are fine, blocked heartbeats are not.
 func enrichHeartbeatPayload(payload *heartbeatPayload, log *zap.Logger) {
+	health := collectPatchHealth()
+	payload.PatchHealth = &health
 	// Firewall is always sent in full — it's small and changes meaningfully.
 	st := cachedFirewallSnapshot()
 	payload.FirewallState = &st
@@ -348,6 +378,9 @@ func enrichHeartbeatPayload(payload *heartbeatPayload, log *zap.Logger) {
 	// heartbeat. The server uses these to flip node_firewall_rules.status.
 	if drained := drainCompletedActions(); len(drained) > 0 {
 		payload.CompletedActions = drained
+	}
+	if agentPatchJournal != nil {
+		payload.CompletedActions = append(payload.CompletedActions, agentPatchJournal.pending()...)
 	}
 	if receipts := drainNetworkPolicyReceipts(); len(receipts) > 0 {
 		payload.NetworkPolicyReceipts = receipts
@@ -384,6 +417,26 @@ func enrichHeartbeatPayload(payload *heartbeatPayload, log *zap.Logger) {
 		return
 	}
 	payload.OSPackages = pkgs
+	if runtime.GOOS == "linux" {
+		scope := ""
+		if len(pkgs) > 0 {
+			scope = pkgs[0].Source
+		} else if _, err := exec.LookPath("dpkg-query"); err == nil {
+			scope = "dpkg"
+		} else if _, err := exec.LookPath("rpm"); err == nil {
+			scope = "rpm"
+		}
+		heartbeatInventorySnapshot.mu.Lock()
+		observed := heartbeatInventorySnapshot.data.collected
+		heartbeatInventorySnapshot.mu.Unlock()
+		candidate := packageinventory.Snapshot{Schema: 1, Scope: scope, Complete: true, ObservedAt: observed, SHA256: packageinventory.Digest(pkgs), Count: len(pkgs)}
+		if candidate.Validate(pkgs, now) == nil {
+			payload.PackageSnapshot = &candidate
+			if scope == "dpkg" {
+				payload.UpdateCandidates = collectAPTCandidates(pkgs)
+			}
+		}
+	}
 	agentInventoryCache.hash = hash
 	agentInventoryCache.count = len(pkgs)
 	agentInventoryCache.kernel = payload.KernelVersion

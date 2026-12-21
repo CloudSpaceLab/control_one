@@ -62,10 +62,11 @@ type Citation struct {
 }
 
 type Request struct {
-	System    string    `json:"system,omitempty"`
-	Messages  []Message `json:"messages"`
-	Tools     []Tool    `json:"tools,omitempty"`
-	MaxTokens int       `json:"max_tokens,omitempty"`
+	System     string         `json:"system,omitempty"`
+	Messages   []Message      `json:"messages"`
+	Tools      []Tool         `json:"tools,omitempty"`
+	JSONSchema map[string]any `json:"-"`
+	MaxTokens  int            `json:"max_tokens,omitempty"`
 }
 
 type StopReason string

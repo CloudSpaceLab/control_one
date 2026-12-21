@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,132 @@ import (
 	"github.com/CloudSpaceLab/control_one/internal/config"
 	"github.com/CloudSpaceLab/control_one/internal/telemetry/logs"
 )
+
+func TestWindowsEventsBackpressureWithoutDroppingDuringOutage(t *testing.T) {
+	var online atomic.Bool
+	received := make(chan int, 30)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		var payload struct {
+			Entries []struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"entries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		for _, entry := range payload.Entries {
+			id, _ := strconv.Atoi(entry.Labels["control_one.windows.record_id"])
+			received <- id
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	client, err := api.NewClient(srv.URL, "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(client, zap.NewNop(), nil)
+	// No spool simulates unavailable local storage. The producer must block
+	// while the remote is unavailable, then continue after delivery recovers.
+	source := config.LogSourceConfig{Program: "security", Type: "eventlog", BatchSize: 1, FlushInterval: 20 * time.Millisecond}
+	raw := make(chan logs.RawLog, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.consumeLogs(ctx, "node-1", source, logs.GetFormatter("default"), raw)
+	go func() {
+		for i := 1; i <= 12; i++ {
+			raw <- logs.RawLog{Timestamp: time.Now(), Message: "fixture", Labels: map[string]string{"control_one.windows.channel": "Security", "control_one.windows.record_id": strconv.Itoa(i)}}
+		}
+	}()
+	time.Sleep(250 * time.Millisecond)
+	online.Store(true)
+	seen := map[int]bool{}
+	deadline := time.After(10 * time.Second)
+	for len(seen) < 12 {
+		select {
+		case id := <-received:
+			seen[id] = true
+		case <-deadline:
+			t.Fatalf("received only %v", seen)
+		}
+	}
+	for i := 1; i <= 12; i++ {
+		if !seen[i] {
+			t.Fatalf("record %d dropped: %v", i, seen)
+		}
+	}
+}
+
+func TestWindowsEventCheckpointAfterDurableOutageSpool(t *testing.T) {
+	var online atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	client, err := api.NewClient(srv.URL, "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(client, zap.NewNop(), nil)
+	spoolDir := t.TempDir()
+	svc.WithDurability(DurabilityOptions{LogSpoolDir: spoolDir, LogSpoolMaxBytes: 1 << 20})
+	cursor := filepath.Join(t.TempDir(), "cursor.json")
+	source := config.LogSourceConfig{Program: "security", Type: "eventlog", CursorStateFile: cursor, BatchSize: 1, FlushInterval: 20 * time.Millisecond}
+	raw := make(chan logs.RawLog, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); svc.consumeLogs(ctx, "node-1", source, logs.GetFormatter("default"), raw) }()
+	raw <- logs.RawLog{Timestamp: time.Now(), Message: "event", Labels: map[string]string{"control_one.windows.channel": "Security", "control_one.windows.record_id": "42"}}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		state, readErr := logs.ReadWindowsEventCursors(cursor)
+		stats, statsErr := svc.LogSpoolStats()
+		if readErr == nil && statsErr == nil && state["Security"] == 42 && stats.Records == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	state, err := logs.ReadWindowsEventCursors(cursor)
+	if err != nil || state["Security"] != 42 {
+		t.Fatalf("checkpoint=%v err=%v", state, err)
+	}
+	stats, err := svc.LogSpoolStats()
+	if err != nil || stats.Records != 1 {
+		t.Fatalf("spool=%+v err=%v", stats, err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first consumer did not stop")
+	}
+	// A new service instance must replay the existing spool after restart.
+	svc = New(client, zap.NewNop(), nil)
+	svc.WithDurability(DurabilityOptions{LogSpoolDir: spoolDir, LogSpoolMaxBytes: 1 << 20})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	go svc.consumeLogs(ctx2, "node-1", source, logs.GetFormatter("default"), make(chan logs.RawLog))
+	online.Store(true)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		stats, _ = svc.LogSpoolStats()
+		if stats.Records == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("durable spool did not replay after outage")
+}
 
 func TestLogReplayKeyStableAndBackfilled(t *testing.T) {
 	t.Parallel()

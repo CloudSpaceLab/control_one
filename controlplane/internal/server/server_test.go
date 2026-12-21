@@ -1225,7 +1225,7 @@ func TestUserAndRoleEndpoints(t *testing.T) {
 	})
 
 	t.Run("update user roles", func(t *testing.T) {
-		payload := updateUserRolesRequest{Roles: []string{"operator", "admin"}}
+		payload := updateUserRolesRequest{Roles: []string{"operator", "admin"}, RoleScope: "global", ExpectedRevision: "fixture-role-revision"}
 		rec := call(http.MethodPatch, "/api/v1/users/"+targetUserID.String(), payload)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 got %d body=%s", rec.Code, rec.Body.String())
@@ -2549,6 +2549,8 @@ func TestAuthorizeAllowsOperationalRolesForViewerAccess(t *testing.T) {
 }
 
 type fakeStore struct {
+	inventorySync       map[uuid.UUID]storage.NodeInventorySync
+	assessments         []storage.NodeAssessment
 	mu                  sync.Mutex
 	nodes               []storage.Node
 	tenants             []storage.Tenant
@@ -3549,6 +3551,21 @@ func (f *fakeStore) ListUserRoles(_ context.Context, userID uuid.UUID) ([]string
 		}
 	}
 	return f.userRoles[userID], nil
+}
+
+func (f *fakeStore) ListGlobalUserRoles(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	// Legacy fixtures contain global assignments only. Scoped cases override this.
+	return f.ListUserRoles(ctx, userID)
+}
+
+func (f *fakeStore) HasCurrentGlobalAdmin(ctx context.Context, userID uuid.UUID) (bool, error) {
+	roles, err := f.ListGlobalUserRoles(ctx, userID)
+	for _, role := range roles {
+		if strings.EqualFold(role, "admin") {
+			return true, err
+		}
+	}
+	return false, err
 }
 
 func (f *fakeStore) GetUser(_ context.Context, userID uuid.UUID) (*storage.User, error) {
@@ -6217,8 +6234,10 @@ func (f *fakeStore) ListAlerts(_ context.Context, filter storage.AlertFilter, li
 	}
 	return out, total, nil
 }
-func (f *fakeStore) AckAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error     { return nil }
-func (f *fakeStore) ResolveAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error { return nil }
+func (f *fakeStore) AckAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID) error { return nil }
+func (f *fakeStore) ApproveAlert(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ map[string]any) error {
+	return nil
+}
 func (f *fakeStore) UpdateAlertDisposition(_ context.Context, id uuid.UUID, params storage.UpdateAlertDispositionParams) (*storage.Alert, error) {
 	for i := range f.alerts {
 		if f.alerts[i].ID != id {
@@ -6923,11 +6942,46 @@ func (f *fakeStore) ReconcileVulnerabilityFindings(_ context.Context, params sto
 		}
 		scopeKey := fakeVulnerabilityPackageKey(finding.PackageName, finding.InstalledVersion, finding.PackageSource, finding.Arch)
 		if _, ok := scoped[scopeKey]; !ok {
+			covered := false
+			if params.ResolveHistoricalVersions {
+				for _, scope := range params.PackageScopes {
+					if scope.PackageName == finding.PackageName && scope.PackageSource == finding.PackageSource && scope.Arch == finding.Arch {
+						covered = true
+					}
+				}
+			}
+			if !covered {
+				continue
+			}
+		}
+		if finding.LastSeenAt.After(observedAt) {
 			continue
 		}
 		activeKey := scopeKey + "|" + strings.ToUpper(strings.TrimSpace(finding.CVEID))
+		if params.CVEIDs != nil {
+			covered := false
+			for _, cveID := range params.CVEIDs {
+				if cveID == finding.CVEID {
+					covered = true
+				}
+			}
+			if !covered {
+				continue
+			}
+		}
 		if _, ok := active[activeKey]; ok {
 			continue
+		}
+		if params.ResolveHistoricalVersions {
+			stillActive := false
+			for _, current := range params.ActiveFindings {
+				if current.PackageName == finding.PackageName && current.PackageSource == finding.PackageSource && current.Arch == finding.Arch && current.CVEID == finding.CVEID {
+					stillActive = true
+				}
+			}
+			if stillActive {
+				continue
+			}
 		}
 		t := observedAt
 		finding.ResolvedAt = &t
@@ -6993,10 +7047,17 @@ func (f *fakeStore) ListNodeVulnerabilityFindings(_ context.Context, filter stor
 	}
 	return out[offset:end], total, nil
 }
-func (f *fakeStore) GetNodeInventorySync(_ context.Context, _ uuid.UUID) (*storage.NodeInventorySync, error) {
+func (f *fakeStore) GetNodeInventorySync(_ context.Context, nodeID uuid.UUID) (*storage.NodeInventorySync, error) {
+	if sync, ok := f.inventorySync[nodeID]; ok {
+		return &sync, nil
+	}
 	return nil, nil
 }
-func (f *fakeStore) UpsertNodeInventorySync(_ context.Context, _ storage.NodeInventorySync) error {
+func (f *fakeStore) UpsertNodeInventorySync(_ context.Context, sync storage.NodeInventorySync) error {
+	if f.inventorySync == nil {
+		f.inventorySync = map[uuid.UUID]storage.NodeInventorySync{}
+	}
+	f.inventorySync[sync.NodeID] = sync
 	return nil
 }
 func (f *fakeStore) TouchNodeInventorySync(_ context.Context, _ uuid.UUID, _ string) (int64, error) {
@@ -7136,6 +7197,7 @@ func (f *fakeStore) CreatePatchApproval(_ context.Context, params storage.Create
 		Status:       storage.ApprovalStatusPending,
 		CreatedAt:    time.Now().UTC(),
 		ExpiresAt:    params.ExpiresAt.UTC(),
+		PolicyHash:   params.PolicyHash,
 	}
 	f.patchApprovals[id] = a
 	copy := a
@@ -9001,4 +9063,29 @@ func TestHandleListNotificationsPreservesActorNameWithoutUserLookup(t *testing.T
 	if len(body.Data) != 1 || body.Data[0].ActorName != "Ada Lovelace" {
 		t.Fatalf("notifications=%+v, want prefilled actor name", body.Data)
 	}
+}
+
+func (f *fakeStore) GetGlobalRoleState(ctx context.Context, user uuid.UUID) (storage.GlobalRoleState, error) {
+	roles, err := f.ListGlobalUserRoles(ctx, user)
+	return storage.GlobalRoleState{Roles: roles, Revision: "fixture-role-revision"}, err
+}
+func (f *fakeStore) ReplaceGlobalRolesAuthorized(ctx context.Context, actor, target uuid.UUID, expected string, roles []string) error {
+	if expected != "fixture-role-revision" {
+		return storage.ErrGovernanceConflict
+	}
+	return f.SetUserRoles(ctx, target, roles)
+}
+
+// Authentication mock implements the source-aware persistence contract. Real
+// source preservation and atomic rollback are exercised against PostgreSQL.
+func (f *fakeStore) PersistAuthenticationRoles(ctx context.Context, authority, subject, email, name string, roles []string) (*storage.User, []string, error) {
+	u, err := f.EnsureUser(ctx, subject, email, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = f.AssignRolesToUser(ctx, u.ID, roles); err != nil {
+		return nil, nil, err
+	}
+	effective, err := f.ListUserRoles(ctx, u.ID)
+	return u, effective, err
 }
