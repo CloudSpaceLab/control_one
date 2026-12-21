@@ -54,7 +54,7 @@ func TestProxyLifecycleDedicatedPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	// Read again through a new Store using the same database. No memory queue.
-	other := *s
+	other := &Store{db: s.db}
 	jobs, err = other.PendingProxyLifecycle(ctx, tenant.ID, node.ID)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
