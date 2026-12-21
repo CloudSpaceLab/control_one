@@ -1,5 +1,8 @@
 # Proposed follow-up commit — review before approval
 
+9 November scheduler investigation: distinct denial reasons and failure diagnostics passed 156 combined shuffled checks plus 25 final targeted checks; the original failure has not been reproduced or diagnosed. The existing main-app readiness check remains blocked by unknown service health. Parent .3t and Phase 4 remain open. [Evidence and limitations](patch-posture-scheduler-investigation-2026-11-09.md).
+
+
 Branch: `0y3/Me/patch-posture-review`
 Base commit already pushed: `e44d461a`
 Status: proposed only; nothing staged or committed by this review.

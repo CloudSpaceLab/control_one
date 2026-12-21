@@ -60,7 +60,7 @@ func TestLDAPGroupSearchFailureRejectsAuthentication(t *testing.T) {
 						entry := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 4, nil, "entry")
 						entry.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "uid=reviewer,dc=example,dc=invalid", "dn"))
 						attrs := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "attributes")
-						for _, pair := range [][2]string{{"mail", "reviewer@example.invalid"}, {"displayName", "Reviewer"}} {
+						for _, pair := range [][2]string{{"mail", "reviewer@example.invalid"}, {"displayName", "Reviewer"}, {"entryUUID", "3c165d1a-d38c-4390-81aa-237e32f69c31"}} {
 							attr := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "attribute")
 							attr.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, pair[0], "name"))
 							values := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSet, nil, "values")

@@ -130,17 +130,19 @@ func (s *Server) authenticateOperator(ctx context.Context, email, password strin
 		if err != nil {
 			return nil, nil, err
 		}
-		// Provision-on-first-login: create a `ldap`-provider user record
-		// the first time we see them. Subsequent logins update last_login.
+		// Provision only by the verified immutable directory key. Email is a
+		// locator; legacy email-only accounts need explicit migration review.
 		emailLower := strings.ToLower(strings.TrimSpace(ldapUser.Email))
 		if emailLower == "" || (local != nil && !strings.EqualFold(strings.TrimSpace(local.Email), emailLower)) {
 			return nil, nil, storage.ErrInvalidCredentials
 		}
-		acct, err := s.store.CreateLocalUser(ctx, storage.CreateLocalUserParams{
-			Email:       emailLower,
-			DisplayName: ldapUser.DisplayName,
-			Provider:    storage.AuthProviderLDAP,
+		identityStore, ok := s.store.(interface {
+			ResolveDirectoryUser(context.Context, string, string, string) (*storage.LocalUser, error)
 		})
+		if !ok || ldapUser.IdentityKey == "" {
+			return nil, nil, storage.ErrRoleSourceReviewRequired
+		}
+		acct, err := identityStore.ResolveDirectoryUser(ctx, ldapUser.IdentityKey, emailLower, ldapUser.DisplayName)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -150,16 +152,16 @@ func (s *Server) authenticateOperator(ctx context.Context, email, password strin
 			return nil, nil, storage.ErrInvalidCredentials
 		}
 		sourceStore, ok := s.store.(interface {
-			ReconcileDirectoryRoleSources(context.Context, uuid.UUID, []string) error
+			ReconcileDirectorySignIn(context.Context, uuid.UUID, string, string, []string) (storage.DirectorySessionRoleState, error)
 		})
 		if !ok {
 			return nil, nil, storage.ErrRoleSourceReviewRequired
 		}
-		if err := sourceStore.ReconcileDirectoryRoleSources(ctx, acct.ID, ldapUser.Roles); err != nil {
+		state, err := sourceStore.ReconcileDirectorySignIn(ctx, acct.ID, ldapUser.IdentityKey, emailLower, ldapUser.Roles)
+		if err != nil {
 			return nil, nil, err
 		}
-		roles, err := s.store.ListUserRoles(ctx, acct.ID)
-		return acct, roles, err
+		return acct, append(state.GlobalRoles, state.TenantRoles...), nil
 	}
 
 	if local != nil {

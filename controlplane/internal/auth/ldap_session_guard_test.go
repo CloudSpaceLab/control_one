@@ -12,8 +12,8 @@ import (
 
 type coherentDirectoryReader struct{}
 
-func (coherentDirectoryReader) ReadSessionRoles(context.Context, string) ([]string, error) {
-	return []string{"viewer"}, nil
+func (coherentDirectoryReader) ReadSessionIdentity(context.Context, string) (*LDAPUser, error) {
+	return &LDAPUser{IdentityKey: "fixture-immutable", Roles: []string{"viewer"}}, nil
 }
 
 type reconcilingDirectoryRoleStore struct {
@@ -41,7 +41,7 @@ func (s *reconcilingDirectoryRoleStore) ReadDirectorySessionRoleState(context.Co
 	if s.snapshot != nil {
 		return *s.snapshot, nil
 	}
-	return storage.DirectorySessionRoleState{GlobalRoles: []string{"viewer"}, DirectoryRoles: []string{"viewer"}}, nil
+	return storage.DirectorySessionRoleState{IdentityKey: "fixture-immutable", GlobalRoles: []string{"viewer"}, DirectoryRoles: []string{"viewer"}}, nil
 }
 
 func TestLDAPSessionCannotCombineRolesAcrossReconciliation(t *testing.T) {
@@ -54,7 +54,7 @@ func TestLDAPSessionCannotCombineRolesAcrossReconciliation(t *testing.T) {
 }
 
 func TestLDAPSessionCoherentSnapshotPreservesIndependentGrants(t *testing.T) {
-	state := storage.DirectorySessionRoleState{GlobalRoles: []string{"admin", "viewer"}, DirectoryRoles: []string{"viewer"}, TenantRoles: []string{"operator"}}
+	state := storage.DirectorySessionRoleState{IdentityKey: "fixture-immutable", GlobalRoles: []string{"admin", "viewer"}, DirectoryRoles: []string{"viewer"}, TenantRoles: []string{"operator"}}
 	store := &reconcilingDirectoryRoleStore{snapshot: &state}
 	roles, err := NewLDAPSessionVerifier(coherentDirectoryReader{}, store)(context.Background(), &storage.LocalUser{ID: uuid.New(), Email: "reviewer@example.invalid"})
 	require.NoError(t, err)
@@ -72,6 +72,8 @@ func TestLDAPSessionCoherentSnapshotRejectsUnavailableOrChangedAuthority(t *test
 		{"storage_failure", &reconcilingDirectoryRoleStore{err: errors.New("snapshot unavailable")}},
 		{"ambiguous_sources", &reconcilingDirectoryRoleStore{err: storage.ErrRoleSourceReviewRequired}},
 		{"cancelled_read", &reconcilingDirectoryRoleStore{err: context.Canceled}},
+		{"reassigned_email_same_roles", &reconcilingDirectoryRoleStore{snapshot: &storage.DirectorySessionRoleState{IdentityKey: "another-person", GlobalRoles: []string{"viewer"}, DirectoryRoles: []string{"viewer"}}}},
+		{"legacy_email_only_account", &reconcilingDirectoryRoleStore{snapshot: &storage.DirectorySessionRoleState{IdentityKey: "ldap:reviewer@example.invalid", GlobalRoles: []string{"viewer"}, DirectoryRoles: []string{"viewer"}}}},
 		{"changed_membership", &reconcilingDirectoryRoleStore{snapshot: &storage.DirectorySessionRoleState{GlobalRoles: []string{"admin"}, DirectoryRoles: []string{"admin"}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

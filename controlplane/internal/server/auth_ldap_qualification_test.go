@@ -30,6 +30,7 @@ type ldapAccountFixture struct {
 	syncErr     error
 	assigned    []string
 	syncCalls   int
+	identityErr error
 }
 
 func (f *ldapAccountFixture) GetLocalUserByEmail(context.Context, string) (*storage.LocalUser, error) {
@@ -45,6 +46,18 @@ func (f *ldapAccountFixture) ReconcileDirectoryRoleSources(_ context.Context, _ 
 	f.syncCalls++
 	f.assigned = append([]string{}, roles...)
 	return f.syncErr
+}
+
+func (f *ldapAccountFixture) ResolveDirectoryUser(context.Context, string, string, string) (*storage.LocalUser, error) {
+	return f.provisioned, f.identityErr
+}
+
+func (f *ldapAccountFixture) ReconcileDirectorySignIn(ctx context.Context, user uuid.UUID, key, email string, roles []string) (storage.DirectorySessionRoleState, error) {
+	if f.provisioned == nil || user != f.provisioned.ID || key != "fixture-immutable" || email != f.provisioned.Email {
+		return storage.DirectorySessionRoleState{}, storage.ErrInvalidCredentials
+	}
+	err := f.ReconcileDirectoryRoleSources(ctx, user, roles)
+	return storage.DirectorySessionRoleState{IdentityKey: key, GlobalRoles: roles, DirectoryRoles: roles}, err
 }
 
 func TestLDAPSignInRequiresCurrentAccountAndSuccessfulRoleSync(t *testing.T) {
@@ -72,7 +85,7 @@ func TestLDAPSignInRequiresCurrentAccountAndSuccessfulRoleSync(t *testing.T) {
 				created.DisabledAt = sql.NullTime{Time: time.Now(), Valid: true}
 			}
 			store := &ldapAccountFixture{fakeStore: &fakeStore{}, existing: existing, provisioned: created, syncErr: tc.syncErr}
-			ldap := &ldapFixture{user: &auth.LDAPUser{Email: "reviewer@example.invalid", Roles: tc.roles}}
+			ldap := &ldapFixture{user: &auth.LDAPUser{IdentityKey: "fixture-immutable", Email: "reviewer@example.invalid", Roles: tc.roles}}
 			srv := &Server{store: store, ldapProvider: ldap}
 			_, _, err := srv.authenticateOperator(context.Background(), "reviewer@example.invalid", "fixture-password")
 			if tc.wantErr {
@@ -106,5 +119,16 @@ func TestLDAPLoginRejectsExistingProviderAndIdentityMismatch(t *testing.T) {
 			require.Equal(t, tc.wantBind, ldap.calls)
 			require.Zero(t, store.syncCalls, "identity mismatch must never change roles")
 		})
+	}
+}
+
+func TestLDAPImmutableBindingFailureNeverReconcilesGrants(t *testing.T) {
+	for _, key := range []string{"", "replacement-directory-subject"} {
+		account := &storage.LocalUser{ID: uuid.New(), Email: "reviewer@example.invalid", AuthProvider: storage.AuthProviderLDAP}
+		store := &ldapAccountFixture{fakeStore: &fakeStore{}, existing: account, provisioned: account, identityErr: storage.ErrRoleSourceReviewRequired}
+		srv := &Server{store: store, ldapProvider: &ldapFixture{user: &auth.LDAPUser{IdentityKey: key, Email: account.Email, Roles: []string{"admin"}}}}
+		_, _, err := srv.authenticateOperator(context.Background(), account.Email, "fixture-password")
+		require.ErrorIs(t, err, storage.ErrRoleSourceReviewRequired)
+		require.Zero(t, store.syncCalls, "reassigned or unbound identity must never rewrite grants")
 	}
 }

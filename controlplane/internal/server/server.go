@@ -1554,6 +1554,15 @@ func (s *Server) handleUserSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/api/v1/users/")
+	if strings.HasSuffix(idStr, "/directory-migration") {
+		userID, err := uuid.Parse(strings.TrimSuffix(idStr, "/directory-migration"))
+		if err != nil {
+			http.Error(w, "invalid user id", 400)
+			return
+		}
+		s.handleDirectoryIdentityMigration(w, r, userID)
+		return
+	}
 	if strings.HasSuffix(idStr, "/authentication-migration") {
 		userID, err := uuid.Parse(strings.TrimSuffix(idStr, "/authentication-migration"))
 		if err != nil {
@@ -3372,6 +3381,8 @@ func New(logger *zap.Logger, cfg *config.Config, store Store, worker TaskQueue) 
 
 	if cfg.LDAP.Enabled {
 		ldapCfg := auth.LDAPConfig{
+			IdentityAttr: cfg.LDAP.IdentityAttr,
+			DirectoryID:  cfg.LDAP.DirectoryID,
 			Enabled:      cfg.LDAP.Enabled,
 			URL:          cfg.LDAP.URL,
 			StartTLS:     cfg.LDAP.StartTLS,

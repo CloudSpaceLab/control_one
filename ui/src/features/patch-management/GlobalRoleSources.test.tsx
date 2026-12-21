@@ -5,6 +5,17 @@ import {GlobalRoleSources} from './GlobalRoleSources';
 const api=vi.hoisted(()=>({getGlobalRoleSources:vi.fn(),reviewGlobalRoleSource:vi.fn(),changeAdministratorRoleSource:vi.fn(),migrateAuthenticationIdentity:vi.fn()}));
 vi.mock('../../hooks/useApiClient',()=>({useApiClient:()=>api}));
 const fixture={revision:'reviewed-snapshot',effective_roles:['viewer'],grants:[{assignment_id:'assignment',role:'viewer',source:'legacy_unknown',expires_at:null}]};
+it.each([false,true])('shows LDAP unattended execution blocked with immutable binding=%s',async(binding)=>{
+ api.getGlobalRoleSources.mockResolvedValue({...fixture,grants:[{...fixture.grants[0],source:'directory'}],execution_authority:{directory_backed:true,authentication_backed:false,configured:false,binding_present:binding,detail:'LDAP-backed unattended patch execution is blocked. Successful sign-in does not authorize these actions.'}});
+ render(<GlobalRoleSources userID="ldap-user" onReviewed={vi.fn()}/>);
+ expect(await screen.findByText('Unattended patch authority')).toBeVisible();
+ expect(screen.getByText('Execution blocked')).toBeVisible();
+ expect(screen.getByText('Directory identity binding')).toBeVisible();
+ expect(screen.getByText(binding?'Retained':'Not retained')).toBeVisible();
+ expect(screen.getByText('Not qualified')).toBeVisible();
+ expect(screen.queryByRole('link',{name:"Review this identity's provider decisions"})).not.toBeInTheDocument();
+ expect(screen.queryByText('Fresh authorization required')).not.toBeInTheDocument();
+});
 beforeEach(()=>{vi.resetAllMocks();api.getGlobalRoleSources.mockResolvedValue(fixture);});
 it('requires a reason and submits the exact reviewed assignment and snapshot',async()=>{
  const user=userEvent.setup();const changed=vi.fn();api.reviewGlobalRoleSource.mockResolvedValue({...fixture,revision:'next',grants:[{...fixture.grants[0],source:'administrator'}]});
@@ -93,13 +104,33 @@ it('binds explicit migration confirmation to the reviewed authority, subject and
 });
 
 it('shows the backend authority block without offering an execution override',async()=>{
- api.getGlobalRoleSources.mockResolvedValue({...fixture,execution_authority:{authentication_backed:true,configured:false,binding_present:true,detail:'The current-provider authority connection is not configured. SSO-backed unattended execution remains blocked.'}});
+ api.getGlobalRoleSources.mockResolvedValue({...fixture,grants:[{...fixture.grants[0],source:'authentication'}],execution_authority:{authentication_backed:true,configured:false,binding_present:true,detail:'The current-provider authority connection is not configured. SSO-backed unattended execution remains blocked.'}});
  render(<GlobalRoleSources userID="sso-user" onReviewed={vi.fn()}/>);
  expect(await screen.findByRole('heading',{name:'Unattended patch authority'})).toBeInTheDocument();
  expect(screen.getByRole('status')).toHaveTextContent('SSO-backed unattended execution remains blocked');
- expect(screen.getByRole('status')).toHaveTextContent('Provider binding: retained');
+ expect(screen.getByText('Retained',{exact:true})).toBeVisible();
+ expect(screen.getByText('Not configured',{exact:true})).toBeVisible();
+ expect(screen.getByText('Execution blocked',{exact:true})).toBeVisible();
+ expect(screen.queryByLabelText('Role source review reason')).not.toBeInTheDocument();
  expect(screen.getByRole('status')).toHaveTextContent('This status does not authorize a patch');
  expect(screen.queryByRole('button',{name:/enable.*execution/i})).not.toBeInTheDocument();
+ const link=screen.getByRole('link',{name:"Review this identity's provider decisions"});
+ const destination=new URL(link.getAttribute('href')!, 'http://localhost');
+ expect(destination.pathname).toMatch(/\/audit$/);
+ expect(destination.searchParams.get('scope')).toBe('global_identity');
+ expect(destination.searchParams.get('action')).toBe('identity.execution_authority.check');
+ expect(destination.searchParams.get('q')).toBe('sso-user');
+ expect(screen.getByText(/A retained allowed snapshot is historical evidence/)).toBeVisible();
+});
+
+it('does not present a configured connection as permission to patch',async()=>{
+ api.getGlobalRoleSources.mockResolvedValue({...fixture,grants:[],effective_roles:[],execution_authority:{authentication_backed:true,configured:true,binding_present:true,detail:'Each action needs fresh provider and local permission checks.'}});
+ render(<GlobalRoleSources userID="sso-user" onReviewed={vi.fn()}/>);
+ expect(await screen.findByText('Fresh authorization required',{exact:true})).toBeVisible();
+ expect(screen.getByText('None',{exact:true})).toBeVisible();
+ expect(screen.queryByLabelText('Role source review reason')).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:/enable.*execution/i})).not.toBeInTheDocument();
+ expect(api.changeAdministratorRoleSource).not.toHaveBeenCalled();
 });
 
 it('withdraws the previous authority and grant snapshot while a refresh is pending',async()=>{

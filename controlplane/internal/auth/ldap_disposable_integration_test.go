@@ -13,12 +13,13 @@ import (
 )
 
 type ldapRoleFixture struct {
-	global []string
-	tenant []string
+	identity string
+	global   []string
+	tenant   []string
 }
 
 func (f *ldapRoleFixture) ReadDirectorySessionRoleState(context.Context, uuid.UUID, string) (storage.DirectorySessionRoleState, error) {
-	return storage.DirectorySessionRoleState{GlobalRoles: f.global, DirectoryRoles: f.global, TenantRoles: f.tenant}, nil
+	return storage.DirectorySessionRoleState{IdentityKey: f.identity, GlobalRoles: f.global, DirectoryRoles: f.global, TenantRoles: f.tenant}, nil
 }
 
 // This test changes only an explicitly designated disposable directory group.
@@ -53,7 +54,7 @@ func TestLDAPDisposableDirectoryGroupChange(t *testing.T) {
 	current, err := provider.ReadSessionRoles(context.Background(), "reviewer@phase4.invalid")
 	require.NoError(t, err)
 	require.Equal(t, []string{"ciso"}, current)
-	roleStore := &ldapRoleFixture{global: []string{"ciso"}, tenant: []string{"viewer"}}
+	roleStore := &ldapRoleFixture{identity: first.IdentityKey, global: []string{"ciso"}, tenant: []string{"viewer"}}
 	guard := NewLDAPSessionVerifier(provider, roleStore)
 	sessionUser := &storage.LocalUser{ID: uuid.New(), Email: "reviewer@phase4.invalid", AuthProvider: storage.AuthProviderLDAP}
 	allowed, err := guard(context.Background(), sessionUser)

@@ -74,9 +74,9 @@ const nodeDelete: AuditLog = {
   created_at: '2026-06-08T00:05:00Z',
 };
 
-function renderAudit() {
+function renderAudit(initialEntry = '/') {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[initialEntry]}>
       <Audit />
     </MemoryRouter>,
   );
@@ -174,12 +174,40 @@ it('requests global identity evidence explicitly without a tenant',async()=>{
  expect(screen.getByText(/Current global administrator access required/)).toBeVisible();
 });
 
-it('does not turn a user resource UUID into a session link',()=>{
- mocks.useAuditLogs.mockReturnValue({...mocks.auditState,error:null,loading:false,data:[{...userLogin,resource_type:'user',resource_id:'2a1779fb-abc0-4fc5-8c8e-cea66c1234a1'}]});
+it.each(['user','identity'])('does not turn a %s resource UUID into a session link',(resourceType)=>{
+ mocks.useAuditLogs.mockReturnValue({...mocks.auditState,error:null,loading:false,data:[{...userLogin,resource_type:resourceType,resource_id:'2a1779fb-abc0-4fc5-8c8e-cea66c1234a1'}]});
  renderAudit();expect(screen.queryByRole('link',{name:/SESS/})).not.toBeInTheDocument();
 });
 
 it('explains global identity denial without a misleading retry or export',async()=>{
  const user=userEvent.setup();mocks.useAuditLogs.mockReturnValue({...mocks.auditState,data:[],error:'Current global administrator required',errorStatus:403,loading:false});renderAudit();await user.selectOptions(screen.getByLabelText('Audit scope'),'global_identity');
  expect(screen.getAllByText('Global audit access restricted').length).toBeGreaterThan(0);expect(screen.queryByRole('button',{name:'Retry'})).not.toBeInTheDocument();expect(screen.getByRole('button',{name:'Export current audit page as CSV'})).toBeDisabled();
+});
+
+describe('identity provider decision links',()=>{
+ const identity='6660e15e-620e-4b29-a96e-01a653d522af';
+ const entry=`/audit?scope=global_identity&action=identity.execution_authority.check&q=${identity}`;
+ beforeEach(()=>{
+  mocks.useAuditLogs.mockReset();
+  mocks.useAuditLogs.mockReturnValue({...mocks.auditState,data:[],error:null,errorStatus:undefined,loading:false});
+ });
+ it('requests the exact identity and action in global scope, including when no decisions exist',()=>{
+  renderAudit(entry);
+  expect(mocks.useAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({scope:'global_identity',tenant_id:undefined,action:'identity.execution_authority.check',resource_id:identity}));
+  expect(screen.getByLabelText('Audit scope')).toHaveValue('global_identity');
+  expect(screen.getByLabelText('Action')).toHaveValue('identity.execution_authority.check');
+  expect(screen.getByLabelText('Search')).toHaveValue(identity);
+  expect(screen.getByRole('note')).toHaveTextContent('No entries means no retained matching evidence, not that execution is allowed');
+ });
+ it('keeps the backend denial visible when a non-administrator opens the exact evidence URL',()=>{
+  mocks.useAuditLogs.mockReturnValue({...mocks.auditState,data:[],error:'Current global administrator required',errorStatus:403,loading:false});
+  renderAudit(entry);
+  expect(screen.getAllByText('Global audit access restricted').length).toBeGreaterThan(0);
+  expect(screen.getByRole('button',{name:'Export current audit page as CSV'})).toBeDisabled();
+  expect(screen.queryByRole('button',{name:'Retry'})).not.toBeInTheDocument();
+ });
+ it('ignores unsupported URL scopes and arbitrary action parameters',()=>{
+  renderAudit('/audit?scope=administrator&action=untrusted.action');
+  expect(mocks.useAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({scope:'tenant',tenant_id:'tenant-1',action:undefined}));
+ });
 });

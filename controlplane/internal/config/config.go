@@ -140,6 +140,8 @@ type OfflineContentConfig struct {
 // LDAPConfig mirrors auth.LDAPConfig so viper can unmarshal directly. See
 // controlplane/internal/auth/ldap.go for field semantics.
 type LDAPConfig struct {
+	IdentityAttr string            `mapstructure:"identity_attr"`
+	DirectoryID  string            `mapstructure:"directory_id"`
 	Enabled      bool              `mapstructure:"enabled"`
 	URL          string            `mapstructure:"url"`
 	StartTLS     bool              `mapstructure:"start_tls"`

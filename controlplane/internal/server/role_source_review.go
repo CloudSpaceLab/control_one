@@ -113,6 +113,15 @@ func (s *Server) handleGlobalRoleSources(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	var executionEvidence any
+	directoryMigrationAvailable := false
+	if directoryStore, ok := s.store.(directoryMigrationStore); ok && s.ldapProvider != nil {
+		_, e := directoryStore.ReadDirectoryMigrationState(r.Context(), user)
+		directoryMigrationAvailable = e == nil
+		if e != nil && !errors.Is(e, storage.ErrRoleSourceReviewRequired) {
+			http.Error(w, "Directory migration evidence unavailable.", 503)
+			return
+		}
+	}
 	if executionStore, ok := s.store.(interface {
 		ExecutionAuthorityReadiness(context.Context, uuid.UUID) (storage.ExecutionAuthorityReadiness, error)
 	}); ok {
@@ -123,5 +132,5 @@ func (s *Server) handleGlobalRoleSources(w http.ResponseWriter, r *http.Request,
 		}
 		executionEvidence = readiness
 	}
-	writeJSON(w, 200, map[string]any{"execution_authority": executionEvidence, "authentication_migration_available": migrationAvailable, "authentication_authorities": s.authenticationMigrationAuthorities(), "revision": state.Revision, "effective_roles": state.Roles, "grants": grants, "administrator_changes_available": changesAvailable})
+	writeJSON(w, 200, map[string]any{"directory_migration_available": directoryMigrationAvailable, "execution_authority": executionEvidence, "authentication_migration_available": migrationAvailable, "authentication_authorities": s.authenticationMigrationAuthorities(), "revision": state.Revision, "effective_roles": state.Roles, "grants": grants, "administrator_changes_available": changesAvailable})
 }

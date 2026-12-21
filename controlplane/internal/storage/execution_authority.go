@@ -99,6 +99,7 @@ func (s *Store) prepareExecutionAuthority(ctx context.Context, tenant uuid.UUID,
 }
 
 type ExecutionAuthorityReadiness struct {
+	DirectoryBacked      bool   `json:"directory_backed"`
 	AuthenticationBacked bool   `json:"authentication_backed"`
 	Configured           bool   `json:"configured"`
 	BindingPresent       bool   `json:"binding_present"`
@@ -109,14 +110,20 @@ type ExecutionAuthorityReadiness struct {
 func (s *Store) ExecutionAuthorityReadiness(ctx context.Context, user uuid.UUID) (ExecutionAuthorityReadiness, error) {
 	var out ExecutionAuthorityReadiness
 	var provider string
-	err := s.db.QueryRowContext(ctx, `SELECT auth_provider,external_id LIKE 'auth:v1:%',EXISTS(SELECT 1 FROM authentication_authority_bindings b WHERE b.user_id=users.id AND b.external_id=users.external_id) FROM users WHERE id=$1`, user).Scan(&provider, &out.AuthenticationBacked, &out.BindingPresent)
+	var immutableDirectory bool
+	err := s.db.QueryRowContext(ctx, `SELECT auth_provider,external_id LIKE 'auth:v1:%',external_id LIKE 'ldap:v1:%',EXISTS(SELECT 1 FROM authentication_authority_bindings b WHERE b.user_id=users.id AND b.external_id=users.external_id) FROM users WHERE id=$1`, user).Scan(&provider, &out.AuthenticationBacked, &immutableDirectory, &out.BindingPresent)
 	if err != nil {
 		return out, err
 	}
 	out.Configured = s.executionAuthority != nil
 	switch {
+	case provider == AuthProviderLDAP:
+		out.DirectoryBacked = true
+		out.Configured = false // The OIDC authority connection cannot qualify LDAP.
+		out.BindingPresent = immutableDirectory
+		out.Detail = "LDAP-backed unattended patch execution is blocked. Current directory authority at scheduling, dispatch and installation start is not yet qualified. Successful sign-in, group reconciliation or an immutable directory binding does not authorize these actions."
 	case !out.AuthenticationBacked:
-		out.Detail = "This identity uses its existing local or directory authorization path."
+		out.Detail = "This identity uses its existing local authorization path."
 	case provider != "oidc":
 		out.Detail = "This connection supports OIDC identities only. Static test-token identities remain blocked from unattended provider-backed execution."
 	case !out.BindingPresent:

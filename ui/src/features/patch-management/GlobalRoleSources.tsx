@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, ShieldCheck, Clock3, AlertTriangle } from 'lucide-react';
+import { RefreshCw, ShieldCheck, Clock3, AlertTriangle, ArrowRight } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { useApiClient } from '../../hooks/useApiClient';
 import type { GlobalRoleSourceEvidence } from '../../lib/api';
+import { DirectoryIdentityMigration } from './DirectoryIdentityMigration';
 
 export function GlobalRoleSources({userID, onReviewed}: {userID: string; onReviewed: () => void}) {
   const api = useApiClient();
@@ -74,7 +75,8 @@ export function GlobalRoleSources({userID, onReviewed}: {userID: string; onRevie
     catch(err){setMigrationDraft(null);setEvidence(null);setError(err instanceof Error?err.message:'Migration failed. Refresh and review again.');}
     finally{setBusy(false);}
   };
-  return <section aria-label="Global role sources" aria-busy={busy} className="border-b border-border-subtle bg-surface/40 p-5 space-y-5">
+  const canReviewSource = evidence && (evidence.authentication_migration_available || evidence.grants.some(g => g.source === 'legacy_unknown' || (g.source === 'administrator' && evidence.administrator_changes_available)));
+  return <section aria-label="Global role sources" aria-busy={busy} className="border-b border-border-subtle bg-surface p-5 space-y-5">
     <div className="flex items-start justify-between gap-4">
       <div className="min-w-0">
         <h3 className="flex items-center gap-2 text-base font-semibold text-foreground"><ShieldCheck className="size-4 text-brand-500" aria-hidden="true" />Global role sources</h3>
@@ -92,12 +94,22 @@ export function GlobalRoleSources({userID, onReviewed}: {userID: string; onRevie
         <span className="text-text-secondary">Effective global roles:</span>
         {evidence.effective_roles.length ? evidence.effective_roles.map(role => <span key={role} className="rounded-full border border-brand-500/25 bg-brand-500/10 px-2.5 py-1 font-medium text-foreground">{role}</span>) : <span className="text-text-secondary">None</span>}
       </div>
-      {evidence.execution_authority?.authentication_backed && <div role="status" className="rounded-xl border border-border-subtle bg-elevated p-4 text-sm">
-        <h4 className="font-semibold text-foreground">Unattended patch authority</h4>
-        <p className="mt-1 text-text-secondary">{evidence.execution_authority.detail}</p>
-        <p className="mt-2 text-xs text-text-secondary">Provider binding: {evidence.execution_authority.binding_present ? 'retained' : 'not retained'} · Authority connection: {evidence.execution_authority.configured ? 'configured' : 'not configured'}. This status does not authorize a patch.</p>
+      {(evidence.execution_authority?.authentication_backed || evidence.execution_authority?.directory_backed) && <div role="status" className="rounded-xl border border-border-subtle bg-surface-2 p-4 text-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="font-semibold text-foreground">Unattended patch authority</h4>
+          <span className="rounded-full border border-state-warning/30 bg-state-warning/10 px-2.5 py-1 text-xs font-medium text-foreground">{evidence.execution_authority.directory_backed || !evidence.execution_authority.configured || !evidence.execution_authority.binding_present ? 'Execution blocked' : 'Fresh authorization required'}</span>
+        </div>
+        <p className="leading-relaxed text-text-secondary">{evidence.execution_authority.detail}</p>
+        <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-border-subtle bg-surface p-3"><dt className="text-xs text-text-secondary">{evidence.execution_authority.directory_backed ? 'Directory identity binding' : 'Provider binding'}</dt><dd className="mt-1 font-medium text-foreground">{evidence.execution_authority.binding_present ? 'Retained' : 'Not retained'}</dd></div>
+          <div className="rounded-lg border border-border-subtle bg-surface p-3"><dt className="text-xs text-text-secondary">{evidence.execution_authority.directory_backed ? 'Unattended directory authority' : 'Authority connection'}</dt><dd className="mt-1 font-medium text-foreground">{evidence.execution_authority.directory_backed ? 'Not qualified' : evidence.execution_authority.configured ? 'Configured' : 'Not configured'}</dd></div>
+        </dl>
+        <div className="space-y-2 border-t border-border-subtle pt-4">
+          {!evidence.execution_authority.directory_backed && <Button asChild variant="outline" size="sm" className="h-auto min-h-9 whitespace-normal justify-between gap-3 text-left"><a href={`${import.meta.env.BASE_URL.replace(/\/$/, '')}/audit?${new URLSearchParams({scope:'global_identity',action:'identity.execution_authority.check',q:userID})}`}>Review this identity&apos;s provider decisions<ArrowRight className="size-4 shrink-0" aria-hidden="true" /></a></Button>}
+          <p className="text-xs leading-relaxed text-text-secondary">{evidence.execution_authority.directory_backed ? 'Scheduling and organizational execution gates continue to refuse LDAP-backed unattended authority. This view does not run a directory authority check or grant permission to install patches.' : 'Global administrator access is required. A retained allowed snapshot is historical evidence, not installation approval or permission to run a patch. This status does not authorize a patch.'}</p>
+        </div>
       </div>}
-      <div className="rounded-xl border border-border-subtle bg-elevated p-4 space-y-4">
+      {canReviewSource && <div className="rounded-xl border border-border-subtle bg-surface-2 p-4 space-y-4">
         <label className="block text-xs font-medium text-foreground">Review reason
           <textarea aria-label="Role source review reason" rows={2} maxLength={2000} value={reason} onChange={e => setReason(e.target.value)} placeholder="Explain the authorization or change being reviewed…" className="mt-1.5 block w-full resize-y rounded-lg border border-border-subtle bg-surface p-2.5 text-sm text-foreground placeholder:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500" />
           <span className="mt-1 block font-normal text-text-secondary">At least 10 characters. Retained with your identity in the audit record.</span>
@@ -110,7 +122,8 @@ export function GlobalRoleSources({userID, onReviewed}: {userID: string; onRevie
           <input id={`source-expiry-${userID}`} aria-label="Administrator grant expiry" type={manualDeadline ? 'text' : 'datetime-local'} placeholder="YYYY-MM-DDTHH:mm" value={deadline} onChange={e => setDeadline(e.target.value)} className="mt-1.5 block w-full rounded-lg border border-border-subtle bg-surface p-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500" />
           <p className="mt-1 text-xs text-text-secondary">{manualDeadline ? 'Use YYYY-MM-DDTHH:mm. ' : ''}The exact UTC deadline appears in the review.</p>
         </div>}
-      </div>
+      </div>}
+      {evidence.directory_migration_available && <DirectoryIdentityMigration userID={userID} onReviewed={()=>{void load();setSuccess('LDAP identity bound. Existing grants and deadlines preserved; previous sessions revoked. Sign in again.');onReviewed();}} />}
       {evidence.authentication_migration_available && <div className="rounded-xl border border-border-subtle p-4 space-y-3">
         <h4 className="font-semibold">Review legacy authentication identity</h4>
         <p className="text-sm">Use the subject confirmed by your configured identity provider. This never merges accounts by email. Local password and LDAP accounts are excluded. Existing grants retain their deadlines and become administrator-owned, independently of later provider claims.</p>

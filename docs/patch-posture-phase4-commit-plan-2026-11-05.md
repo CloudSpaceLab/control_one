@@ -1,5 +1,8 @@
 > **API access-token profile,6 November2026:** browser ID-token fallback removed; explicit API audience/type/client/scope/lifetime checks passed automated tests and main-app SSO verification. Live API access token200, ID token401 and Viewer administration403. Provider-specific/Entra qualification remains open. [Evidence and limits](control-one-organizational-sso-guide-2026-11-05.md#verified-api-access-token-profile---6-november-2026).
 
+9 November scheduler investigation: distinct denial reasons and failure diagnostics passed 156 combined shuffled checks plus 25 final targeted checks; the original failure has not been reproduced or diagnosed. The existing main-app readiness check remains blocked by unknown service health. Parent .3t and Phase 4 remain open. [Evidence and limitations](patch-posture-scheduler-investigation-2026-11-09.md).
+
+
 <!-- identity-audit-status-20261106 -->
 6 November execution-authority follow-up: the optional single-provider current-authority contract, transactional issuer/subject binding and schedule/dispatch/start guards are implemented with bounded isolated tests. The main-app demonstration proved fresh SSO retains a binding while preserving Viewer restrictions and the unconfigured unattended-execution block. **The identity parent and Phase 4 remain open:** the configured/permitted live provider workflow and actual provider qualification are still outstanding. No multi-organization or VM work was reintroduced. [Current evidence and limits](patch-posture-organization-policy-2026-11-03.md#current-provider-execution-authority---6-november-2026).
 
@@ -298,3 +301,6 @@ Execution-authority follow-up (6 November): include the new executionauthority c
 
 
 Browser exchange follow-up (6 November): review ui/src/lib/oidc.ts, oidc.test.ts, oidc-network.test.ts, AuthCallback.tsx and AuthCallback.test.tsx with the updated acceptance/evidence guides. Timeout and size guards are product code; local screenshots/test reports/build output are evidence artifacts. The live network-outage test was declined and remains unperformed; do not describe this change as complete Phase 4 or actual-provider qualification.
+
+
+9 November follow-up (uncommitted): scheduler diagnostic changes are in controlplane/internal/storage/patch_automation.go, patch_automation_test.go and new patch_automation_diagnostics_test.go, with the scheduler investigation and related acceptance documentation. Prior approved commit 1902d4f5 is already pushed. Do not include local candidate overrides/binaries, test database data or evidence logs in a source commit. The original historical .3t remains open; the new passing tests are not a proven root cause.

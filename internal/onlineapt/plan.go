@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -413,10 +412,8 @@ func Prepare(ctx context.Context, spec Spec, request patchsupport.OnlinePreparat
 		return plan, err
 	}
 	plan = patchsupport.OnlinePlan{RepositoryHosts: append([]string(nil), request.RepositoryHosts...), Version: 1, NodeID: request.NodeID, Mode: request.Mode, ProxyURL: request.ProxyURL, TransportContext: request.TransportContext, InstalledStateSHA256: state, InputsSHA256: inputs, Requested: append([]string(nil), request.Packages...)}
-	if request.Mode == "proxy" {
-		if err = validateProxySources(root, request.RepositoryHosts); err != nil {
-			return plan, err
-		}
+	if err = prepareSources(root, request.Mode == "proxy", request.RepositoryHosts); err != nil {
+		return plan, err
 	}
 	if out, e := exec.CommandContext(ctx, "dpkg", "--audit").CombinedOutput(); e != nil || len(bytes.TrimSpace(out)) > 0 {
 		return plan, fmt.Errorf("package manager needs recovery before planning")
@@ -618,46 +615,6 @@ func canonicalPath(path string) error {
 		}
 		if current == filepath.Dir(current) {
 			break
-		}
-	}
-	return nil
-}
-
-// A broad or misconfigured proxy cannot widen the reviewed repository policy.
-// This bounded profile permits exact hosts over standard HTTP(S) ports only.
-func validateProxySources(root string, hosts []string) error {
-	refs := regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*:(?://)?[^\s\]<>]+`)
-	for _, path := range []string{filepath.Join(root, "sources.list"), filepath.Join(root, "sources.list.d")} {
-		err := filepath.WalkDir(path, func(file string, d os.DirEntry, e error) error {
-			if e != nil {
-				return e
-			}
-			if d.IsDir() {
-				return nil
-			}
-			body, e := os.ReadFile(file)
-			if e != nil {
-				return e
-			}
-			for _, raw := range refs.FindAllString(string(body), -1) {
-				u, e := url.Parse(raw)
-				if e != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || (u.Port() != "" && u.Port() != "80" && u.Port() != "443") {
-					return fmt.Errorf("proxy sources require approved HTTP(S) hosts and standard ports")
-				}
-				allowed := false
-				for _, host := range hosts {
-					if strings.EqualFold(host, u.Hostname()) {
-						allowed = true
-					}
-				}
-				if !allowed {
-					return fmt.Errorf("APT source is outside the reviewed proxy repository host policy")
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 	}
 	return nil

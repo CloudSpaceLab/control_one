@@ -13,7 +13,7 @@ type LDAPSessionRoleStore interface {
 	ReadDirectorySessionRoleState(context.Context, uuid.UUID, string) (storage.DirectorySessionRoleState, error)
 }
 type LDAPSessionRoleReader interface {
-	ReadSessionRoles(context.Context, string) ([]string, error)
+	ReadSessionIdentity(context.Context, string) (*LDAPUser, error)
 }
 
 // NewLDAPSessionVerifier checks current directory evidence on every request.
@@ -24,13 +24,16 @@ func NewLDAPSessionVerifier(directory LDAPSessionRoleReader, store LDAPSessionRo
 		if directory == nil || store == nil || user == nil {
 			return nil, errors.New("LDAP session verification unavailable")
 		}
-		current, err := directory.ReadSessionRoles(ctx, user.Email)
+		current, err := directory.ReadSessionIdentity(ctx, user.Email)
 		if err != nil {
 			return nil, err
 		}
 		state, err := store.ReadDirectorySessionRoleState(ctx, user.ID, user.Email)
 		if err != nil {
 			return nil, err
+		}
+		if current == nil || current.IdentityKey == "" || current.IdentityKey != state.IdentityKey {
+			return nil, errors.New("LDAP immutable identity changed or requires review")
 		}
 		normalize := func(in []string) map[string]bool {
 			out := make(map[string]bool)
@@ -39,7 +42,7 @@ func NewLDAPSessionVerifier(directory LDAPSessionRoleReader, store LDAPSessionRo
 			}
 			return out
 		}
-		expected, stored := normalize(current), normalize(state.DirectoryRoles)
+		expected, stored := normalize(current.Roles), normalize(state.DirectoryRoles)
 		if len(expected) != len(stored) {
 			return nil, errors.New("LDAP roles changed or cannot be reconciled; sign in again")
 		}

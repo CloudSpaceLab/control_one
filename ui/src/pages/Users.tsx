@@ -470,11 +470,11 @@ export function Users(): JSX.Element {
           }}
         >
           <div
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-lg border border-border-subtle bg-elevated shadow-[var(--shadow-panel)]"
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-border-subtle bg-surface shadow-[var(--shadow-panel)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-border-subtle bg-elevated p-5">
-              <h2 id="edit-user-roles-title" className="min-w-0 break-words font-display text-base font-semibold">
+            <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-border-subtle bg-surface p-5">
+              <h2 id="edit-user-roles-title" style={{fontSize:'1.125rem',lineHeight:1.5}} className="min-w-0 break-words font-display font-semibold">
                 Edit Roles for {selectedUser.display_name || selectedUser.external_id}
               </h2>
               <Button

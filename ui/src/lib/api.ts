@@ -1716,7 +1716,8 @@ export interface Profile {
 }
 
 export interface GlobalRoleSourceEvidence {
-  execution_authority?: {authentication_backed: boolean; configured: boolean; binding_present: boolean; detail: string} | null;
+	directory_migration_available?: boolean;
+  execution_authority?: {directory_backed?: boolean; authentication_backed: boolean; configured: boolean; binding_present: boolean; detail: string} | null;
   authentication_migration_available?: boolean;
   authentication_authorities?: string[];
   administrator_changes_available?: boolean;
@@ -3549,6 +3550,14 @@ export class APIClient {
 
   async migrateAuthenticationIdentity(userID: string, body: {expected_revision: string; authority: string; subject: string; reason: string; preserve_as_administrator: boolean}): Promise<GlobalRoleSourceEvidence> {
     return this.request<GlobalRoleSourceEvidence>(`/api/v1/users/${encodeURIComponent(userID)}/authentication-migration`, {method:'POST',body:JSON.stringify(body)});
+  }
+
+  async previewDirectoryMigration(userID: string): Promise<{email: string; revision: string; identity_key: string; directory_dn: string}> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userID)}/directory-migration`);
+  }
+
+  async applyDirectoryMigration(userID: string, body: {expected_revision: string; expected_identity_key: string; reason: string; preserve_existing_grants: boolean}): Promise<{migrated: boolean; detail: string}> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userID)}/directory-migration`, {method:'POST',body:JSON.stringify(body)});
   }
 
   async getGlobalRoleSources(userID: string): Promise<GlobalRoleSourceEvidence> {
