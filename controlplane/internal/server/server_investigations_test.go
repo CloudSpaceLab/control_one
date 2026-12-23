@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/auth"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/doris"
 	"github.com/CloudSpaceLab/control_one/controlplane/internal/storage"
+	"github.com/CloudSpaceLab/control_one/internal/contentpacks"
 )
 
 type scopedServerInvestigationStore struct {
@@ -279,5 +281,52 @@ func TestServerInvestigationAssessmentBindsToCitedReview(t *testing.T) {
 	}
 	if report.Assessment == nil || report.Assessment.Impact != "Unknown" || report.Assessment.NextAction != "Check source" {
 		t.Fatalf("review changed the assessment: %+v", report.Assessment)
+	}
+}
+
+func TestServerInvestigationReportsObservedWindowsDeliveryDelay(t *testing.T) {
+	lag := 91.0
+	now := time.Now().UTC()
+	report := serverInvestigation{}
+	report.addRetainedEvidenceWithGeo(context.Background(), "Telemetry logs", storage.ForensicRetainedEvents{
+		Sources: []storage.ForensicRetainedSource{{Source: "Security", Count: 1, Earliest: now, Latest: now, MaxWindowsDeliveryLagSeconds: &lag, WindowsDeliveryLagSamples: 1}},
+	}, nil, nil)
+	if len(report.Coverage) != 1 || !strings.Contains(report.Coverage[0].Note, "91 seconds") || !strings.Contains(report.Coverage[0].Note, "does not measure current backlog") {
+		t.Fatalf("delivery delay must include its limitations: %+v", report.Coverage)
+	}
+}
+
+type forensicQueueTestStore struct {
+	*fakeStore
+	rows            []storage.ContentPackSourceRuntimeStateRecord
+	requestedTenant uuid.UUID
+	requestedQuery  string
+}
+
+func (s *forensicQueueTestStore) ListContentPackSourceRuntimeStatesFiltered(_ context.Context, tenant uuid.UUID, filter storage.ContentPackSourceRuntimeStateFilter, _, _ int) ([]storage.ContentPackSourceRuntimeStateRecord, int, error) {
+	s.requestedTenant, s.requestedQuery = tenant, filter.Query
+	return s.rows, len(s.rows), nil
+}
+
+func TestForensicLogQueueCoverageScopeAndFreshness(t *testing.T) {
+	tenant, nodeID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	id := "node:" + nodeID.String() + "/control_one.agent_spool"
+	state := contentpacks.SourceRuntimeState{SourceInstanceID: id, SourceID: "control_one.agent_spool", NodeID: nodeID.String(), LastHealthAt: &now, Labels: map[string]string{"log_spool_records": "3", "log_spool_max_bytes": "1024"}}
+	store := &forensicQueueTestStore{fakeStore: &fakeStore{}, rows: []storage.ContentPackSourceRuntimeStateRecord{{TenantID: tenant, State: state}}}
+	server := &Server{store: store}
+	node := &storage.Node{ID: nodeID, TenantID: tenant}
+	item := server.forensicLogQueueCoverage(context.Background(), node, now.Add(time.Minute))
+	if store.requestedTenant != tenant || store.requestedQuery != id || item.State != "Observed" || !strings.Contains(item.Note, "3 durable log batches") || !strings.Contains(item.Note, "does not count") {
+		t.Fatalf("incorrect scoped queue: %+v", item)
+	}
+	item = server.forensicLogQueueCoverage(context.Background(), node, now.Add(6*time.Minute))
+	if item.State != "Data unavailable" || !strings.Contains(item.Note, "too old") {
+		t.Fatalf("stale queue must be unavailable: %+v", item)
+	}
+	store.rows[0].TenantID = uuid.New()
+	item = server.forensicLogQueueCoverage(context.Background(), node, now)
+	if item.State != "Data unavailable" {
+		t.Fatalf("cross-tenant queue leaked: %+v", item)
 	}
 }

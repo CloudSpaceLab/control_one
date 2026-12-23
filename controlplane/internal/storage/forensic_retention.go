@@ -10,10 +10,12 @@ import (
 )
 
 type ForensicRetainedSource struct {
-	Source   string    `json:"source"`
-	Count    int       `json:"retained_count"`
-	Earliest time.Time `json:"earliest"`
-	Latest   time.Time `json:"latest"`
+	Source                       string    `json:"source"`
+	Count                        int       `json:"retained_count"`
+	Earliest                     time.Time `json:"earliest"`
+	Latest                       time.Time `json:"latest"`
+	MaxWindowsDeliveryLagSeconds *float64  `json:"max_windows_delivery_lag_seconds,omitempty"`
+	WindowsDeliveryLagSamples    int       `json:"windows_delivery_lag_samples,omitempty"`
 }
 
 type ForensicRetainedEvent struct {
@@ -45,18 +47,22 @@ func (s *Store) ReadForensicRetainedEvents(ctx context.Context, tenant, node uui
            'provider', labels->>'control_one.windows.provider', 'channel', labels->>'control_one.windows.channel',
            'computer', labels->>'control_one.windows.computer', 'timestamp', labels->>'control_one.windows.timestamp'
          )) END AS windows,
-         CASE labels->>'control_one.raw_message_retained' WHEN 'true' THEN TRUE WHEN 'false' THEN FALSE END AS message_retained
+         CASE labels->>'control_one.raw_message_retained' WHEN 'true' THEN TRUE WHEN 'false' THEN FALSE END AS message_retained,
+         CASE WHEN labels ? 'control_one.windows.timestamp' AND created_at >= timestamp
+           THEN EXTRACT(EPOCH FROM (created_at - timestamp))::double precision END AS delivery_lag_seconds
   FROM telemetry_logs WHERE tenant_id = $1 AND node_id = $2 AND timestamp BETWEEN $3 AND $4`
 	if security {
 		rows = `
    SELECT id, COALESCE(NULLIF(BTRIM(source), ''), 'Unspecified source') AS source,
           fired_at AS observed_at, event_type || ' (' || severity || ')' AS summary,
-          jsonb_strip_nulls(jsonb_build_object('ip', details->>'src_ip', 'direction', details->>'direction')) AS origin
+          jsonb_strip_nulls(jsonb_build_object('ip', details->>'src_ip', 'direction', details->>'direction')) AS origin,
+          NULL::double precision AS delivery_lag_seconds
    FROM security_events WHERE tenant_id = $1 AND node_id = $2 AND fired_at BETWEEN $3 AND $4`
 	}
 	query := `WITH retained AS NOT MATERIALIZED (` + rows + `),
   sources AS (
-   SELECT source, COUNT(*) AS retained_count, MIN(observed_at) AS earliest, MAX(observed_at) AS latest
+   SELECT source, COUNT(*) AS retained_count, MIN(observed_at) AS earliest, MAX(observed_at) AS latest,
+          MAX(delivery_lag_seconds) AS max_windows_delivery_lag_seconds, COUNT(delivery_lag_seconds) AS windows_delivery_lag_samples
    FROM retained GROUP BY source
   ),
   included AS (

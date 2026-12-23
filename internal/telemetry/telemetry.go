@@ -363,7 +363,17 @@ func (s *Service) runCollectorLoop(ctx context.Context, nodeID string, source co
 			}
 			continue
 		}
-		s.updateLogSourceState(source, "running", "")
+		if ready, ok := collector.(interface{ SetReadyCallback(func()) }); ok {
+			// Keep an earlier failure visible until the collector has actually
+			// validated its sources and checkpoints, not merely started retrying.
+			ready.SetReadyCallback(func() {
+				if ctx.Err() == nil {
+					s.updateLogSourceState(source, "running", "")
+				}
+			})
+		} else {
+			s.updateLogSourceState(source, "running", "")
+		}
 
 		if err := collector.Run(ctx, out); err != nil && ctx.Err() == nil {
 			s.updateLogSourceState(source, "stopped", err.Error())

@@ -200,6 +200,8 @@ export function buildExecutiveReport(investigation: ServerInvestigation, exporte
   const age = newest ? (Date.parse(report.captured_at) - Date.parse(newest)) / 3_600_000 : NaN;
   block((gaps || (report.collector_state_available ? 'No collector gaps were reported.' : 'Collector status unavailable.')) +
     '\n' + (Number.isFinite(age) && age >= 0 ? 'Latest inventory observation was ' + Math.floor(age) + ' hours old at capture (' + (age > freshnessHours ? 'stale' : 'within threshold') + ').' : 'Inventory freshness is undetermined.'));
+  const logQueue = (report.coverage ?? []).find((item) => item.source === 'Agent log delivery queue');
+  if (logQueue?.note) block(logQueue.note);
   section('Recommended actions');
   block(assessment?.next_action || 'Review the supporting evidence and collection limitations, then record and submit analyst findings for review.');
   block('See the SOC Investigation Report and Full Forensic Evidence Report for supporting records and technical detail.');

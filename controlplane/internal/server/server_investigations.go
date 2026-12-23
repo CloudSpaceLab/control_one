@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -213,7 +214,47 @@ func (s *Server) collectServerEvidence(ctx context.Context, node *storage.Node, 
 	}
 	report.Inventory = report.Inventory[:min(total, limit)]
 	report.Coverage = append(report.Coverage, inventory)
+	report.Coverage = append(report.Coverage, s.forensicLogQueueCoverage(ctx, node, report.CapturedAt))
 	sortServerEvidence(report.Timeline)
+}
+
+// forensicLogQueueCoverage uses the existing tenant-scoped agent heartbeat
+// state. It is a capture-time snapshot, not a measure of historical backlog.
+func (s *Server) forensicLogQueueCoverage(ctx context.Context, node *storage.Node, captured time.Time) serverEvidenceCoverage {
+	item := serverEvidenceCoverage{Source: "Agent log delivery queue", State: "Data unavailable", Note: "The agent did not provide a current durable log queue measurement. This does not establish whether records are waiting in Windows logs or memory."}
+	reader, ok := s.store.(contentPackSourceRuntimeStateSearchStore)
+	if !ok || node == nil || node.ID == uuid.Nil || node.TenantID == uuid.Nil {
+		return item
+	}
+	id := "node:" + node.ID.String() + "/control_one.agent_spool"
+	rows, _, err := reader.ListContentPackSourceRuntimeStatesFiltered(ctx, node.TenantID, storage.ContentPackSourceRuntimeStateFilter{Query: id}, 10, 0)
+	if err != nil {
+		return item
+	}
+	for _, row := range rows {
+		state := row.State
+		if row.TenantID != node.TenantID || state.SourceInstanceID != id || state.NodeID != node.ID.String() || state.SourceID != "control_one.agent_spool" || state.LastHealthAt == nil {
+			continue
+		}
+		batches, err := strconv.ParseInt(state.Labels["log_spool_records"], 10, 64)
+		capacity, capErr := strconv.ParseInt(state.Labels["log_spool_max_bytes"], 10, 64)
+		if err != nil || capErr != nil || batches < 0 || capacity <= 0 {
+			return item
+		}
+		at := state.LastHealthAt.UTC()
+		if captured.IsZero() {
+			captured = time.Now().UTC()
+		}
+		age := captured.Sub(at)
+		if age < -time.Minute || age > 5*time.Minute {
+			item.Note = fmt.Sprintf("The last agent queue measurement was reported at %s and is too old or clock-skewed to establish the current queue. Windows log and memory backlog are not measured.", at.Format("2006-01-02 15:04:05 UTC"))
+			return item
+		}
+		item.State = "Observed"
+		item.Note = fmt.Sprintf("At the agent heartbeat on %s, %d durable log batches were queued for delivery. This capture-time snapshot is not the investigation-period history and does not count records waiting in Windows logs, memory, or other queues.", at.Format("2006-01-02 15:04:05 UTC"), batches)
+		return item
+	}
+	return item
 }
 
 // Connection-table direction is not provenance-qualified: existing Windows
@@ -307,6 +348,9 @@ func (report *serverInvestigation) addRetainedEvidenceWithGeo(ctx context.Contex
 		item.Earliest, item.Latest = &source.Earliest, &source.Latest
 		if included[source.Source] < source.Count {
 			item.Note = "The report includes the newest 100 records across this source group."
+		}
+		if source.MaxWindowsDeliveryLagSeconds != nil && source.WindowsDeliveryLagSamples > 0 {
+			item.Note += fmt.Sprintf(" For %d retained Windows records, the longest observed time from source event to server storage was %.0f seconds. Clock differences can affect this measure; it does not measure current backlog or establish completeness.", source.WindowsDeliveryLagSamples, *source.MaxWindowsDeliveryLagSeconds)
 		}
 		report.Coverage = append(report.Coverage, item)
 	}

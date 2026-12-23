@@ -12,7 +12,7 @@ describe('server forensic PDF', () => {
       start: observed, end: observed, captured_at: observed, analyst: 'analyst', state: 'Approved',
       findings: 'Root cause undetermined.', evidence_ids: ['event-0'],
       assessment: { disposition: 'suspicious', severity: 'low', confidence: 'medium', impact: 'Undetermined', next_action: 'Check the source evidence' },
-      coverage: [{ source: 'Telemetry logs', state: 'Observed', note: 'Retained events.' }],
+      coverage: [{ source: 'Telemetry logs', state: 'Observed', note: 'Retained events.' }, { source: 'Agent log delivery queue', state: 'Observed', note: '3 durable log batches queued for delivery; Windows log backlog is not measured.' }],
       timeline: Array.from({ length: 40 }, (_, index) => ({
         id: 'event-' + index, source: 'Telemetry log', observed_at: observed,
         windows: index === 0 ? { event_id: '4634', record_id: '1245', timestamp: '2026-12-16T09:00:00.1234567Z' } : undefined,
@@ -56,5 +56,11 @@ describe('server forensic PDF', () => {
     expect(count(soc)).toBeLessThan(count(bytes));
     expect(count(executive)).toBeLessThan(count(soc));
     expect(soc).toContain('/Subtype /Link');
+    const decoded = (content: string) => [...content.matchAll(/\/Length (\d+)\s*\/Filter \/FlateDecode\s*>>\r?\nstream\r?\n/g)].map((match) => {
+      const start = match.index + match[0].length;
+      return inflateSync(Buffer.from(content.slice(start, start + Number(match[1])), 'latin1')).toString('latin1');
+    }).join('\n');
+    expect(decoded(soc)).toContain('3 durable log batches');
+    expect(decoded(executive)).toContain('3 durable log batches');
   });
 });
