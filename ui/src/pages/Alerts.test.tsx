@@ -289,12 +289,25 @@ describe('Alerts page failure states', () => {
     expect(mocks.listAlerts).toHaveBeenCalledWith(expect.objectContaining({ tenantId: undefined, limit: 25, offset: 0 }));
   });
 
-  it('does not show all-clear or empty inbox copy when alerts fail to load', async () => {
+  it('shows loading instead of zero alert counts before the first response', () => {
+    mocks.listAlerts.mockReturnValue(new Promise(() => {}));
+
+    renderAlerts();
+
+    expect(screen.getAllByText('Loading…')).toHaveLength(3);
+    expect(screen.getByText('ALERTS / Loading…')).toBeInTheDocument();
+    expect(screen.queryByText('All clear')).not.toBeInTheDocument();
+    expect(screen.queryByText('No alerts')).not.toBeInTheDocument();
+  });
+
+  it('does not show all-clear or zero counts when alerts fail to load', async () => {
     mocks.listAlerts.mockRejectedValueOnce(new Error('alerts store unavailable'));
 
     renderAlerts();
 
     expect(await screen.findByRole('alert')).toHaveTextContent('alerts store unavailable');
+    expect(screen.getAllByText('Unavailable')).toHaveLength(3);
+    expect(screen.getByText('ALERTS / Unavailable')).toBeInTheDocument();
     expect(screen.getByText('Alerts could not be loaded')).toBeInTheDocument();
     expect(screen.queryByText('All clear')).not.toBeInTheDocument();
     expect(screen.queryByText('No alerts')).not.toBeInTheDocument();

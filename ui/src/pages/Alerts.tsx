@@ -289,6 +289,7 @@ export function Alerts(): JSX.Element {
   const [state, setState] = useState<typeof STATE_FILTERS[number]>('open');
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [loading, setLoading] = useState(false);
+  const [alertsLoaded, setAlertsLoaded] = useState(false);
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [alertActionError, setAlertActionError] = useState<string | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
@@ -451,6 +452,7 @@ export function Alerts(): JSX.Element {
       }
       setAlerts(resp.data);
       setAlertsError(null);
+      setAlertsLoaded(true);
     } catch (err) {
       if (seq !== requestSeq.current) return;
       setAlerts([]);
@@ -1034,7 +1036,10 @@ export function Alerts(): JSX.Element {
     },
   ];
 
-  const allClear = !loading && alerts.length === 0 && state === 'open';
+  const countsLoading = !alertsError && (loading || !alertsLoaded);
+  const countsUnavailable = Boolean(alertsError);
+  const countValue = (value: number) => countsUnavailable ? 'Unavailable' : countsLoading ? 'Loading…' : value;
+  const allClear = !loading && alertsLoaded && !alertsError && alerts.length === 0 && state === 'open';
 
   const tabClass = (t: PageTab) =>
     `px-4 py-2 text-sm font-medium rounded-t-md transition-colors ${
@@ -1059,7 +1064,7 @@ export function Alerts(): JSX.Element {
       <div className="flex gap-1 border-b border-border-subtle">
         <button type="button" className={tabClass('alerts')} onClick={() => setPageTab('alerts')}>
           Inbox
-          {counts.total > 0 && (
+          {!countsLoading && !countsUnavailable && counts.total > 0 && (
             <span className="ml-1.5 rounded-full bg-state-critical/20 px-1.5 py-0.5 text-xs text-state-critical">
               {counts.total}
             </span>
@@ -1073,9 +1078,9 @@ export function Alerts(): JSX.Element {
       {pageTab === 'alerts' && (
         <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <KpiTile label="OPEN ALERTS" value={counts.total} tone={counts.total > 0 ? 'warning' : 'healthy'} />
-            <KpiTile label="CRITICAL" value={counts.critical} tone={counts.critical > 0 ? 'critical' : 'healthy'} />
-            <KpiTile label="HIGH" value={counts.high} tone={counts.high > 0 ? 'degraded' : 'healthy'} />
+            <KpiTile label="OPEN ALERTS" value={countValue(counts.total)} tone={countsLoading || countsUnavailable ? 'brand' : counts.total > 0 ? 'warning' : 'healthy'} />
+            <KpiTile label="CRITICAL" value={countValue(counts.critical)} tone={countsLoading || countsUnavailable ? 'brand' : counts.critical > 0 ? 'critical' : 'healthy'} />
+            <KpiTile label="HIGH" value={countValue(counts.high)} tone={countsLoading || countsUnavailable ? 'brand' : counts.high > 0 ? 'degraded' : 'healthy'} />
           </div>
 
           <CriticalResponseCenter
@@ -1207,7 +1212,7 @@ export function Alerts(): JSX.Element {
             </Panel>
           )}
 
-<Panel padding="sm" tone="inset" eyebrow={`ALERTS / ${total}`} title="Inbox">
+<Panel padding="sm" tone="inset" eyebrow={`ALERTS / ${countValue(total)}`} title="Inbox">
             {selectedAlertIds.size > 0 ? (
               <div className="mb-3 flex flex-wrap items-end gap-2 rounded-md border border-border-subtle bg-surface p-3">
                 <span className="mr-auto text-sm font-medium text-foreground">{selectedAlertIds.size} selected</span>
@@ -1230,7 +1235,7 @@ export function Alerts(): JSX.Element {
               columns={columns}
               rows={alerts}
               rowKey={(r) => r.id}
-              loading={loading}
+              loading={countsLoading}
               compact
               sorting={sorting}
               onSortingChange={setSorting}
@@ -1257,13 +1262,13 @@ export function Alerts(): JSX.Element {
                 )
               }
             />
-            <Pagination
+            {!countsLoading && !countsUnavailable && <Pagination
               page={page}
               pageSize={pageSize}
               total={total}
               onPageChange={setPage}
               className="mt-3"
-            />
+            />}
           </Panel>
         </>
       )}
