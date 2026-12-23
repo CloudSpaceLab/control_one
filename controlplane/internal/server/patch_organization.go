@@ -137,12 +137,14 @@ func (s *Server) handlePatchOrganizationPolicy(w http.ResponseWriter, r *http.Re
 			} else if urgency == nil || record.UrgencyRevision != urgency.Revision || record.OperationsRevision != operations.Revision {
 				reason = "Saved controls changed; renewed policy review is required."
 			} else {
-				for _, id := range []uuid.UUID{record.Policy.OwnerID, record.Policy.ApproverID} {
-					requiredRoles := []string{roleAdmin}
-					if id == record.Policy.ApproverID {
-						requiredRoles = append(requiredRoles, roleCISO)
-					}
-					allowed, e := store.UserHasTenantRole(r.Context(), id, tenant, requiredRoles)
+				for _, person := range []struct {
+					id    uuid.UUID
+					roles []string
+				}{
+					{record.Policy.OwnerID, []string{roleAdmin}},
+					{record.Policy.ApproverID, []string{roleAdmin, roleCISO}},
+				} {
+					allowed, e := store.UserHasTenantRole(r.Context(), person.id, tenant, person.roles)
 					if e != nil {
 						http.Error(w, "cannot revalidate policy authority", 503)
 						return

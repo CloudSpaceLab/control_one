@@ -33,10 +33,35 @@ func TestOrganizationExecutionRequiresIndependentCISOAndFreshBinding(t *testing.
 	require.NoError(t, e)
 	_, e = s.SavePatchOrganizationPolicy(ctx, f.tenant, f.actor, 2, "approve", p)
 	require.Error(t, e)
+	t.Run("approval waits for concurrent identity disablement", func(t *testing.T) {
+		blocker, err := s.db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer blocker.Rollback()
+		_, err = blocker.ExecContext(ctx, `UPDATE users SET disabled_at=clock_timestamp() WHERE id=$1`, reviewer.ID)
+		require.NoError(t, err)
+
+		bounded, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		_, err = s.SavePatchOrganizationPolicy(bounded, f.tenant, reviewer.ID, 2, "approve", p)
+		require.ErrorIs(t, bounded.Err(), context.DeadlineExceeded)
+		require.Error(t, err, "approval must wait for the pending account change")
+		require.NoError(t, blocker.Commit())
+		t.Cleanup(func() {
+			_, err := s.db.ExecContext(ctx, `UPDATE users SET disabled_at=NULL WHERE id=$1`, reviewer.ID)
+			require.NoError(t, err)
+		})
+
+		_, err = s.SavePatchOrganizationPolicy(ctx, f.tenant, reviewer.ID, 2, "approve", p)
+		require.ErrorContains(t, err, "current organizational identity unavailable")
+		saved, err := s.GetPatchOrganizationPolicy(ctx, f.tenant)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), saved.Revision)
+		require.Equal(t, "review", saved.Status)
+	})
 	approved, e := s.SavePatchOrganizationPolicy(ctx, f.tenant, reviewer.ID, 2, "approve", p)
 	require.NoError(t, e)
 	require.NotEmpty(t, approved.BoundControls)
-	for _, scopeCase := range []string{"wrong window", "unapproved package", "wrong node", "offline path", "excluded dependency"} {
+	for _, scopeCase := range []string{"wrong window", "unapproved package", "wrong node", "offline path", "excluded dependency", "plan scope mismatch", "same revision controls drift"} {
 		t.Run(scopeCase, func(t *testing.T) {
 			tx, err := s.db.BeginTx(ctx, nil)
 			require.NoError(t, err)
@@ -56,12 +81,31 @@ func TestOrganizationExecutionRequiresIndependentCISOAndFreshBinding(t *testing.
 			case "excluded dependency":
 				_, err = tx.ExecContext(ctx, `UPDATE patch_review_operations SET document=jsonb_set(document,'{automation,exclusions}','["lib-blocked"]') WHERE tenant_id=$1`, f.tenant)
 				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, `UPDATE patch_organization_policy SET bound_controls=jsonb_set(bound_controls,'{operations,automation,exclusions}','["lib-blocked"]') WHERE tenant_id=$1`, f.tenant)
+				require.NoError(t, err)
 				plan := scoped["online_plan"].(map[string]any)
 				plan["resolved"] = append(plan["resolved"].([]any), map[string]any{"name": "lib-blocked", "version": "2"})
+			case "plan scope mismatch":
+				scoped["online_plan"].(map[string]any)["requested"] = []string{"outside-the-reviewed-selection"}
+			case "same revision controls drift":
+				_, err = tx.ExecContext(ctx, `UPDATE patch_review_operations SET document=jsonb_set(document,'{automation,max_wave_size}','99') WHERE tenant_id=$1`, f.tenant)
+				require.NoError(t, err)
+				_, err = checkPatchOrganizationTx(ctx, tx, f.tenant, nil)
+				require.ErrorContains(t, err, "differ from the reviewed snapshot")
 			}
 			raw, err := json.Marshal(scoped)
 			require.NoError(t, err)
-			require.Error(t, checkPatchOrganizationScopeTx(ctx, tx, f.tenant, node, mode, raw, 3))
+			err = checkPatchOrganizationScopeTx(ctx, tx, f.tenant, node, mode, raw, 3)
+			switch scopeCase {
+			case "excluded dependency":
+				require.ErrorContains(t, err, "resolved dependency is excluded")
+			case "plan scope mismatch":
+				require.ErrorContains(t, err, "exact online plan differs")
+			case "same revision controls drift":
+				require.ErrorContains(t, err, "differ from the reviewed snapshot")
+			default:
+				require.Error(t, err)
+			}
 		})
 	}
 	for _, scenario := range []struct {
@@ -120,6 +164,22 @@ func TestOrganizationExecutionRequiresIndependentCISOAndFreshBinding(t *testing.
 	require.NoError(t, e)
 	require.NotNil(t, state.JobID)
 	require.NoError(t, s.CheckPatchOrganizationExecution(ctx, f.tenant, f.node, *state.JobID))
+	t.Run("reviewed controls drift blocks dispatch and start without changing the revision", func(t *testing.T) {
+		var original string
+		require.NoError(t, s.db.QueryRowContext(ctx, `SELECT document::text FROM patch_review_operations WHERE tenant_id=$1`, f.tenant).Scan(&original))
+		t.Cleanup(func() {
+			_, err := s.db.ExecContext(ctx, `UPDATE patch_review_operations SET document=$2::jsonb WHERE tenant_id=$1`, f.tenant, original)
+			require.NoError(t, err)
+		})
+		_, err := s.db.ExecContext(ctx, `UPDATE patch_review_operations SET document=jsonb_set(document,'{automation,exclusions}','["lib-blocked"]') WHERE tenant_id=$1`, f.tenant)
+		require.NoError(t, err)
+		_, err = s.DispatchPatchJob(ctx, params)
+		require.ErrorContains(t, err, "differ from the reviewed snapshot")
+		require.ErrorContains(t, s.CheckPatchOrganizationExecution(ctx, f.tenant, f.node, *state.JobID), "differ from the reviewed snapshot")
+		var jobs int
+		require.NoError(t, s.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE tenant_id=$1`, f.tenant).Scan(&jobs))
+		require.Equal(t, 1, jobs)
+	})
 	// Exercise the actual dispatch and start boundaries, not only the helper.
 	// The database is a disposable fixture and the provider is restored below.
 	_, e = s.db.ExecContext(ctx, `UPDATE users SET auth_provider='ldap' WHERE id=$1`, reviewer.ID)

@@ -200,6 +200,7 @@ func TestNativeOnlineRealInstallation(t *testing.T) {
 	t.Setenv("CONTROLONE_ONLINE_TEST_ROOT", spec.Root)
 	out, err := Install(ctx, spec, p, binary, nil)
 	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "APT pre-install guard receipt verified for plan "+p.SHA256)
 	after, err := exec.Command("dpkg-query", "-W", "-f=${Version}", "liblzma5").Output()
 	require.NoError(t, err)
 	require.Equal(t, "5.6.1+really5.4.5-1ubuntu0.4", string(after))

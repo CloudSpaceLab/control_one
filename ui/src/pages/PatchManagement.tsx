@@ -17,10 +17,7 @@ import {currentOnlinePlan,hasOnlinePlanner,requireCurrentOnlinePlan,onlinePlanFo
 import { OfflineContentReview } from '../features/patch-management/OfflineContentReview';
 import { OfflinePlanPreparation } from '../features/patch-management/OfflinePlanPreparation';
 import {ProxyManagementDialog} from '../features/patch-management/ProxyManagementDialog';
-import {PatchReviewPanel} from '../features/patch-management/PatchReviewPanel';
-import {PatchOrganizationPanel} from '../features/patch-management/PatchOrganizationPanel';
-import {TenantRolePanel} from '../features/patch-management/TenantRolePanel';
-import {PatchOperationsPanel} from '../features/patch-management/PatchOperationsPanel';
+import { PatchReviewWorkspace } from '../features/patch-management/PatchReviewWorkspace';
 import type {
   PatchDeployment,
   PatchDeploymentSummary,
@@ -179,6 +176,7 @@ export function PatchManagement(): JSX.Element {
         }
       />
 
+      {tab !== 'reviews' && <>
       <PatchAssessmentNotice assessment={loadErrors.posture ? undefined : posture?.assessment} />
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
@@ -230,6 +228,8 @@ export function PatchManagement(): JSX.Element {
         </div>
       </div>
 
+      </>}
+
       <div className="flex items-center gap-1 overflow-x-auto border-b border-border">
         <TabButton
           active={tab === 'deployments'}
@@ -274,7 +274,7 @@ export function PatchManagement(): JSX.Element {
         </Alert>
       ) : null}
 
-      {tab==='reviews'&&currentTenantId&&<><TenantRolePanel tenantId={currentTenantId}/><PatchOrganizationPanel tenantId={currentTenantId}/><PatchReviewPanel tenantId={currentTenantId}/><PatchOperationsPanel tenantId={currentTenantId}/></>}
+      {tab === 'reviews' && <PatchReviewWorkspace key={currentTenantId} tenantId={currentTenantId} />}
       {tab === 'deployments' && (
         <DeploymentsPanel
           loading={loading}

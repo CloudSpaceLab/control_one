@@ -1,0 +1,371 @@
+.patch-review-workspace {
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+.patch-review-heading {
+  margin-bottom: 1.5rem;
+}
+
+.patch-review-heading h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.5rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.3;
+}
+
+.patch-review-heading p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.patch-review-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  align-items: start;
+  gap: 1.5rem;
+}
+
+.patch-review-navigation {
+  position: sticky;
+  top: 1.5rem;
+  display: flex;
+  height: auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.4rem;
+  overflow: visible;
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  background: var(--bg-surface);
+  padding: 0.5rem;
+}
+
+.patch-review-section-link {
+  justify-content: flex-start;
+  gap: 0.7rem;
+  border: 1px solid transparent;
+  border-radius: 0.65rem;
+  padding: 0.85rem 0.7rem;
+  text-align: left;
+  text-transform: none;
+  white-space: normal;
+  letter-spacing: normal;
+}
+
+.patch-review-section-link svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.patch-review-section-link strong,
+.patch-review-section-link small {
+  display: block;
+}
+
+.patch-review-section-link strong {
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.patch-review-section-link small {
+  margin-top: 0.15rem;
+  font-size: 0.72rem;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.patch-review-section-link[data-state='active'] {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+.patch-review-section-link[data-state='active'] svg {
+  color: #818cf8;
+}
+
+.patch-review-content,
+.patch-review-panel {
+  min-width: 0;
+  margin-top: 0;
+}
+
+.patch-review-panel[hidden] {
+  display: none;
+}
+
+.patch-review-panel > section {
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  background: var(--bg-surface);
+  padding: clamp(1.1rem, 2vw, 1.75rem);
+}
+
+.patch-review-panel h2 {
+  font-size: 1.15rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.4;
+}
+
+.patch-review-panel h3 {
+  margin-top: 1.5rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.patch-review-panel p {
+  max-width: 70ch;
+  font-size: 0.8125rem;
+  line-height: 1.7;
+}
+
+.patch-review-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.patch-review-panel button {
+  height: auto;
+  min-height: 2rem;
+  max-width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.5rem;
+  background: var(--bg-surface-2);
+  padding: 0.4rem 0.7rem;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.patch-review-panel button.patch-review-primary-action {
+  border-color: #4f46e5;
+  background: #4f46e5;
+  color: white;
+}
+
+.patch-review-evidence {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 0.9rem;
+}
+
+.patch-review-evidence p + p {
+  margin-top: 0.4rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.patch-review-panel section > p:first-of-type {
+  color: var(--text-secondary);
+}
+
+.patch-review-panel details {
+  margin-top: 1.25rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  background: var(--bg-surface-2);
+  padding: 1rem;
+}
+
+.patch-review-panel summary {
+  cursor: pointer;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.patch-review-panel details[open] > summary {
+  margin-bottom: 1rem;
+}
+
+.patch-review-panel fieldset,
+.patch-review-panel .patch-review-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 0.85rem;
+}
+
+.patch-review-panel fieldset > :not(label),
+.patch-review-panel label:has(textarea),
+.patch-review-panel label:has(input[type='checkbox']) {
+  grid-column: 1 / -1;
+}
+
+.patch-review-panel fieldset > label,
+.patch-review-panel .patch-review-form-grid > label {
+  margin-top: 0;
+}
+
+.patch-review-panel details > label {
+  display: inline-block;
+  width: calc(50% - 0.65rem);
+  margin: 0 0.5rem 0.85rem 0;
+  vertical-align: top;
+}
+
+.patch-review-panel details > label:has(textarea),
+.patch-review-panel details > label:has(input[type='checkbox']) {
+  width: 100%;
+}
+
+.patch-review-panel fieldset > label:first-child {
+  grid-column: 1 / -1;
+}
+
+.patch-review-panel fieldset > legend {
+  margin-bottom: 0.7rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.patch-review-panel .patch-review-help {
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  padding: 0 0 0.75rem;
+}
+
+.patch-review-panel label {
+  display: block;
+  margin-top: 0.9rem;
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.patch-review-panel input:not([type='checkbox']),
+.patch-review-panel select,
+.patch-review-panel textarea {
+  margin-top: 0.4rem;
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+.patch-review-panel input[type='number'] {
+  max-width: 10rem;
+}
+
+.patch-review-panel input[type='datetime-local'] {
+  max-width: 20rem;
+}
+
+.patch-review-panel textarea {
+  min-height: 5rem;
+  resize: vertical;
+}
+
+.patch-review-panel dl {
+  gap: 0.65rem;
+}
+
+.patch-review-context {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+
+.patch-review-context p {
+  margin: 0;
+}
+
+.patch-review-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0;
+}
+
+.patch-review-scope-grid > div {
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.65rem;
+  background: var(--bg-surface);
+  padding: 1rem;
+}
+
+.patch-review-scope-grid h3 {
+  margin: 0 0 0.6rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.patch-review-scope-grid p {
+  margin: 0.5rem 0 0;
+  font-size: 0.8rem;
+}
+
+.patch-review-scope-window {
+  grid-column: 1 / -1;
+}
+
+.patch-review-panel dl > div {
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.5rem;
+  background: var(--bg-surface);
+  padding: 0.7rem;
+}
+
+.patch-review-panel dt {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.patch-review-panel dd {
+  margin: 0.25rem 0 0;
+  font-weight: 600;
+}
+
+.patch-review-panel ul {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.patch-review-panel li {
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 0.65rem;
+}
+
+@media (max-width: 960px) {
+  .patch-review-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  .patch-review-navigation {
+    position: static;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .patch-review-navigation {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .patch-review-panel dl,
+  .patch-review-scope-grid,
+  .patch-review-panel fieldset,
+  .patch-review-panel .patch-review-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .patch-review-panel details > label {
+    width: 100%;
+    margin-right: 0;
+  }
+}

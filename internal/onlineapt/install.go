@@ -195,5 +195,6 @@ func Install(ctx context.Context, spec Spec, p patchsupport.OnlinePlan, guardBin
 	if e != nil || len(bytes.TrimSpace(audit)) != 0 {
 		return out, fmt.Errorf("post-install package manager audit failed")
 	}
+	out = append(out, []byte(fmt.Sprintf("\nAPT pre-install guard receipt verified for plan %s; installed versions verified; dpkg audit clean.\n", p.SHA256))...)
 	return out, nil
 }

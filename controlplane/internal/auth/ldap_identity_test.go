@@ -9,6 +9,38 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestLDAPEligibilityRequiresVerifiedTransportAndServiceIdentity(t *testing.T) {
+	cfg := LDAPConfig{Enabled: true, URL: "ldap://directory.example.invalid", UserBaseDN: "dc=example,dc=invalid", EligibilityFilter: "(employeeType=active)"}
+	_, err := NewLDAPProvider(cfg, zap.NewNop())
+	require.ErrorContains(t, err, "certificate-verified")
+	cfg.StartTLS = true
+	_, err = NewLDAPProvider(cfg, zap.NewNop())
+	require.ErrorContains(t, err, "service identity")
+	cfg.BindDN = "cn=service,dc=example,dc=invalid"
+	cfg.BindPassword = "fixture"
+	_, err = NewLDAPProvider(cfg, zap.NewNop())
+	require.NoError(t, err)
+	cfg.SkipVerify = true
+	_, err = NewLDAPProvider(cfg, zap.NewNop())
+	require.ErrorContains(t, err, "certificate-verified")
+}
+
+func TestLDAPFallbackRoleCannotGrantElevatedAccess(t *testing.T) {
+	cfg := LDAPConfig{Enabled: true, URL: "ldaps://directory.example.invalid", UserBaseDN: "dc=example,dc=invalid"}
+	for _, role := range []string{"admin", "operator", "ciso", "investigator", "unknown"} {
+		cfg.DefaultRole = role
+		provider, err := NewLDAPProvider(cfg, zap.NewNop())
+		require.ErrorContains(t, err, "ldap.default_role must be viewer")
+		require.Nil(t, provider)
+	}
+	for _, role := range []string{"", "viewer", " Viewer "} {
+		cfg.DefaultRole = role
+		provider, err := NewLDAPProvider(cfg, zap.NewNop())
+		require.NoError(t, err)
+		require.Equal(t, "viewer", provider.cfg.DefaultRole)
+	}
+}
+
 func TestLDAPImmutableIdentityCoordinates(t *testing.T) {
 	config := LDAPConfig{Enabled: true, URL: "ldaps://directory.example.invalid", UserBaseDN: "dc=example,dc=invalid", DirectoryID: "corporate-directory"}
 	p, err := NewLDAPProvider(config, zap.NewNop())

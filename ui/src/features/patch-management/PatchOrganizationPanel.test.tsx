@@ -2,6 +2,27 @@ import {render,screen,waitFor,fireEvent} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {beforeEach,it,expect,vi} from 'vitest';
 import {PatchOrganizationPanel} from './PatchOrganizationPanel';
+
+it('shows the saved disruption controls for the independent reviewer', async () => {
+  const response = fixture();
+  api.getPatchOrganizationPolicy.mockResolvedValue({...response, record: {...response.record, bound_controls: {
+    urgency: {rules: []},
+    operations: {
+      retention: {days: 90, legal_hold: true},
+      notifications: {enabled: false},
+      automation: {
+        mode: 'approved_scheduled', enabled: true, node_ids: ['node-1'], canary_node_ids: ['node-1'],
+        packages: ['liblzma5'], exclusions: [], window_id: 'window-1',
+        valid_until: '2026-12-28T10:00:00Z', health_profile: 'ubuntu-apt-service-reboot-v1',
+        require_reboot_verification: true, require_health: false,
+      },
+    },
+  }}});
+  render(<PatchOrganizationPanel tenantId="lab"/>);
+  expect(await screen.findByText(/ubuntu-apt-service-reboot-v1/)).toHaveTextContent('2026-12-28T10:00:00Z');
+  expect(screen.getByText('Reboot verification').nextElementSibling).toHaveTextContent('Required');
+  expect(screen.getByText('Service health').nextElementSibling).toHaveTextContent('Disabled in saved controls');
+});
 const api=vi.hoisted(()=>({getPatchOrganizationPolicy:vi.fn(),savePatchOrganizationPolicy:vi.fn()}));
 vi.mock('@/hooks/useApiClient',()=>({useApiClient:()=>api}));
 const fixture=()=>({record:{revision:2,status:'review',policy:{name:'Lab-only',owner_id:'author',approver_id:'approver',responsibilities:'Lab',scope:'No production',customer_authorization:'Fixture',exclusions:'All production',reason:'Test',effective_at:'2026-11-03T09:00:00Z',expires_at:'2026-11-04T09:00:00Z'},urgency_revision:1,operations_revision:7,authored_by:'author',changed_by:'author'},history:[],history_limit:50,administrators:[{id:'author',name:'Author'},{id:'approver',name:'Approver'}],can_manage:true,current_user_id:'author',review_status:'Policy is review.',installation_authorized:false,execution_integration:'Sign-off only; installation remains separate.'});

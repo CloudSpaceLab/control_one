@@ -33,24 +33,25 @@ import (
 // `ldap://` or `ldaps://` form. BindDN + BindPassword are the service
 // account used to search for user DNs.
 type LDAPConfig struct {
-	Enabled      bool              `mapstructure:"enabled"`
-	URL          string            `mapstructure:"url"`
-	StartTLS     bool              `mapstructure:"start_tls"`
-	SkipVerify   bool              `mapstructure:"skip_verify"`
-	BindDN       string            `mapstructure:"bind_dn"`
-	BindPassword string            `mapstructure:"bind_password"`
-	UserBaseDN   string            `mapstructure:"user_base_dn"`
-	UserFilter   string            `mapstructure:"user_filter"` // default: (|(mail=%s)(uid=%s))
-	GroupBaseDN  string            `mapstructure:"group_base_dn"`
-	GroupFilter  string            `mapstructure:"group_filter"`   // default: (member=%s)
-	GroupAttr    string            `mapstructure:"group_attr"`     // default: cn
-	EmailAttr    string            `mapstructure:"email_attr"`     // default: mail
-	NameAttr     string            `mapstructure:"name_attr"`      // default: displayName
-	IdentityAttr string            `mapstructure:"identity_attr"`  // entryUUID (OpenLDAP) or objectGUID (AD)
-	DirectoryID  string            `mapstructure:"directory_id"`   // stable directory scope; defaults to URL + base DN
-	GroupRoleMap map[string]string `mapstructure:"group_role_map"` // ldap_group_name -> control_one_role
-	DefaultRole  string            `mapstructure:"default_role"`   // when no group matches; default "viewer"
-	Timeout      time.Duration     `mapstructure:"timeout"`
+	Enabled           bool              `mapstructure:"enabled"`
+	URL               string            `mapstructure:"url"`
+	StartTLS          bool              `mapstructure:"start_tls"`
+	SkipVerify        bool              `mapstructure:"skip_verify"`
+	BindDN            string            `mapstructure:"bind_dn"`
+	BindPassword      string            `mapstructure:"bind_password"`
+	UserBaseDN        string            `mapstructure:"user_base_dn"`
+	UserFilter        string            `mapstructure:"user_filter"`        // default: (|(mail=%s)(uid=%s))
+	EligibilityFilter string            `mapstructure:"eligibility_filter"` // directory-owned active-account predicate
+	GroupBaseDN       string            `mapstructure:"group_base_dn"`
+	GroupFilter       string            `mapstructure:"group_filter"`   // default: (member=%s)
+	GroupAttr         string            `mapstructure:"group_attr"`     // default: cn
+	EmailAttr         string            `mapstructure:"email_attr"`     // default: mail
+	NameAttr          string            `mapstructure:"name_attr"`      // default: displayName
+	IdentityAttr      string            `mapstructure:"identity_attr"`  // entryUUID (OpenLDAP) or objectGUID (AD)
+	DirectoryID       string            `mapstructure:"directory_id"`   // stable directory scope; defaults to URL + base DN
+	GroupRoleMap      map[string]string `mapstructure:"group_role_map"` // ldap_group_name -> control_one_role
+	DefaultRole       string            `mapstructure:"default_role"`   // when no group matches; default "viewer"
+	Timeout           time.Duration     `mapstructure:"timeout"`
 }
 
 // LDAPProvider authenticates users against an LDAP directory. Stateless +
@@ -75,6 +76,19 @@ func NewLDAPProvider(cfg LDAPConfig, log *zap.Logger) (*LDAPProvider, error) {
 	if cfg.UserFilter == "" {
 		cfg.UserFilter = "(|(mail=%s)(uid=%s)(sAMAccountName=%s))"
 	}
+	cfg.EligibilityFilter = strings.TrimSpace(cfg.EligibilityFilter)
+	if cfg.EligibilityFilter != "" {
+		if _, err := ldap.CompileFilter(cfg.EligibilityFilter); err != nil {
+			return nil, errors.New("ldap.eligibility_filter must be a valid LDAP filter")
+		}
+		endpoint, err := url.Parse(cfg.URL)
+		if err != nil || cfg.SkipVerify || (endpoint.Scheme != "ldaps" && !(endpoint.Scheme == "ldap" && cfg.StartTLS)) {
+			return nil, errors.New("ldap.eligibility_filter requires certificate-verified LDAPS or StartTLS")
+		}
+		if strings.TrimSpace(cfg.BindDN) == "" || cfg.BindPassword == "" {
+			return nil, errors.New("ldap.eligibility_filter requires a directory service identity")
+		}
+	}
 	if cfg.GroupFilter == "" {
 		cfg.GroupFilter = "(member=%s)"
 	}
@@ -96,8 +110,12 @@ func NewLDAPProvider(cfg LDAPConfig, log *zap.Logger) (*LDAPProvider, error) {
 	if cfg.DirectoryID == "" {
 		cfg.DirectoryID = cfg.URL + "\x00" + cfg.UserBaseDN
 	}
+	cfg.DefaultRole = strings.ToLower(strings.TrimSpace(cfg.DefaultRole))
 	if cfg.DefaultRole == "" {
 		cfg.DefaultRole = "viewer"
+	}
+	if cfg.DefaultRole != "viewer" {
+		return nil, errors.New("ldap.default_role must be viewer; assign elevated roles through explicit group mappings")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
@@ -154,6 +172,9 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, login, password string)
 	if err != nil {
 		return nil, fmt.Errorf("ldap user search: %w", err)
 	}
+	if len(res.Referrals) != 0 {
+		return nil, errors.New("ldap: incomplete user search")
+	}
 	if len(res.Entries) == 0 {
 		return nil, ErrLDAPUnknownUser
 	}
@@ -164,6 +185,9 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, login, password string)
 	entry := res.Entries[0]
 	identity, err := p.identityKey(entry)
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkEligibility(conn, entry.DN, identity); err != nil {
 		return nil, err
 	}
 
@@ -205,12 +229,14 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, login, password string)
 		))
 		if err != nil {
 			return nil, fmt.Errorf("ldap group search: %w", err)
-		} else {
-			for _, g := range gres.Entries {
-				name := g.GetAttributeValue(p.cfg.GroupAttr)
-				if name != "" {
-					user.Groups = append(user.Groups, name)
-				}
+		}
+		if len(gres.Referrals) != 0 {
+			return nil, errors.New("ldap: incomplete group search")
+		}
+		for _, g := range gres.Entries {
+			name := g.GetAttributeValue(p.cfg.GroupAttr)
+			if name != "" {
+				user.Groups = append(user.Groups, name)
 			}
 		}
 	}
@@ -308,6 +334,24 @@ func substituteAll(template, value string) string {
 	return out
 }
 
+// Check the uniquely located account separately. Filtering the locator itself
+// could hide another entry with the same locator and make an ambiguity seem safe.
+func (p *LDAPProvider) checkEligibility(conn *ldap.Conn, dn, identity string) error {
+	if p.cfg.EligibilityFilter == "" {
+		return nil
+	}
+	result, err := conn.Search(ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1,
+		int(p.cfg.Timeout/time.Second), false, p.cfg.EligibilityFilter, []string{p.cfg.IdentityAttr}, nil))
+	if err != nil || len(result.Referrals) != 0 || len(result.Entries) != 1 {
+		return errors.New("LDAP account eligibility could not be verified")
+	}
+	key, err := p.identityKey(result.Entries[0])
+	if err != nil || key != identity {
+		return errors.New("LDAP account eligibility identity changed")
+	}
+	return nil
+}
+
 // Sentinel errors. Caller maps both to HTTP 401.
 var (
 	ErrLDAPUnknownUser        = errors.New("ldap: unknown user")
@@ -348,6 +392,9 @@ func (p *LDAPProvider) ReadSessionIdentity(ctx context.Context, email string) (*
 	if err != nil {
 		return nil, fmt.Errorf("LDAP session user search: %w", err)
 	}
+	if len(result.Referrals) != 0 {
+		return nil, errors.New("LDAP session user search incomplete")
+	}
 	if len(result.Entries) != 1 || !strings.EqualFold(strings.TrimSpace(result.Entries[0].GetAttributeValue(p.cfg.EmailAttr)), email) {
 		return nil, errors.New("LDAP session identity unavailable or ambiguous")
 	}
@@ -356,12 +403,18 @@ func (p *LDAPProvider) ReadSessionIdentity(ctx context.Context, email string) (*
 		return nil, err
 	}
 	dn := result.Entries[0].DN
+	if err := p.checkEligibility(conn, dn, identity); err != nil {
+		return nil, err
+	}
 	var groups []string
 	if p.cfg.GroupBaseDN != "" {
 		filter = substituteAll(p.cfg.GroupFilter, ldap.EscapeFilter(result.Entries[0].DN))
 		result, err = conn.Search(ldap.NewSearchRequest(p.cfg.GroupBaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, int(p.cfg.Timeout/time.Second), false, filter, []string{p.cfg.GroupAttr}, nil))
 		if err != nil {
 			return nil, fmt.Errorf("LDAP session group search: %w", err)
+		}
+		if len(result.Referrals) != 0 {
+			return nil, errors.New("LDAP session group search incomplete")
 		}
 		for _, entry := range result.Entries {
 			if group := entry.GetAttributeValue(p.cfg.GroupAttr); group != "" {

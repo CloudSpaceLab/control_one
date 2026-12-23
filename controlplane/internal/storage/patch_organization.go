@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/CloudSpaceLab/control_one/internal/patchgovernance"
@@ -65,13 +66,26 @@ func (s *Store) ListPatchOrganizationHistory(ctx context.Context, tenant uuid.UU
 }
 
 func organizationRole(ctx context.Context, tx *sql.Tx, tenant, user uuid.UUID, roles []string) error {
-	var allowed bool
-	e := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE ur.user_id=$1 AND u.disabled_at IS NULL AND (ur.tenant_id=$2 OR ur.tenant_id IS NULL) AND r.name=ANY($3) AND (ur.expires_at IS NULL OR ur.expires_at>clock_timestamp()))`, user, tenant, pq.Array(roles)).Scan(&allowed)
-	if e != nil {
-		return e
-	}
-	if !allowed {
+	var assignment uuid.UUID
+	e := tx.QueryRowContext(ctx, `SELECT ur.id FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE ur.user_id=$1 AND u.disabled_at IS NULL AND (ur.tenant_id=$2 OR ur.tenant_id IS NULL) AND r.name=ANY($3) AND (ur.expires_at IS NULL OR ur.expires_at>clock_timestamp()) ORDER BY ur.id LIMIT 1 FOR SHARE OF ur`, user, tenant, pq.Array(roles)).Scan(&assignment)
+	if e == sql.ErrNoRows {
 		return fmt.Errorf("identity lacks the current tenant role required for this policy action")
+	}
+	return e
+}
+
+// Use the same stable identity order as the global grant writers.
+func lockOrganizationIdentities(ctx context.Context, tx *sql.Tx, ids ...uuid.UUID) error {
+	slices.SortFunc(ids, func(a, b uuid.UUID) int { return slices.Compare(a[:], b[:]) })
+	for _, id := range slices.Compact(ids) {
+		var locked uuid.UUID
+		err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 AND disabled_at IS NULL FOR SHARE`, id).Scan(&locked)
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("current organizational identity unavailable")
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -81,6 +95,27 @@ func organizationAdmin(ctx context.Context, tx *sql.Tx, tenant, user uuid.UUID) 
 }
 func organizationApprover(ctx context.Context, tx *sql.Tx, tenant, user uuid.UUID) error {
 	return organizationRole(ctx, tx, tenant, user, []string{"admin", "ciso"})
+}
+
+func checkOrganizationControlsSnapshot(ctx context.Context, tx *sql.Tx, tenant uuid.UUID, snapshot json.RawMessage) error {
+	var matches bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(
+			$2::jsonb = jsonb_build_object('urgency',g.document,'operations',o.document),
+			false
+		)
+		FROM patch_governance_policy g
+		JOIN patch_review_operations o ON o.tenant_id=g.tenant_id
+		WHERE g.tenant_id=$1
+		FOR SHARE OF g,o
+	`, tenant, string(snapshot)).Scan(&matches)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("saved controls differ from the reviewed snapshot; save and review a fresh draft")
+	}
+	return nil
 }
 
 func (s *Store) ListPatchOrganizationPeople(ctx context.Context, tenant uuid.UUID) ([]PatchReviewRecipient, error) {
@@ -118,15 +153,31 @@ func (s *Store) SavePatchOrganizationPolicy(ctx context.Context, tenant, actor u
 	if action == "approve" {
 		checkActor = organizationApprover
 	}
-	if e = checkActor(ctx, tx, tenant, actor); e != nil {
-		return out, e
-	}
 	current, e := scanOrganization(tx.QueryRowContext(ctx, `SELECT `+organizationColumns+` FROM patch_organization_policy WHERE tenant_id=$1 FOR UPDATE`, tenant))
 	if e != nil && e != sql.ErrNoRows {
 		return out, e
 	}
 	if current.Revision != expected {
 		return out, ErrGovernanceConflict
+	}
+	identities := []uuid.UUID{actor}
+	switch action {
+	case "draft":
+		if e = p.Validate(time.Now().UTC()); e != nil {
+			return out, e
+		}
+		identities = append(identities, p.OwnerID, p.ApproverID)
+	case "submit", "approve":
+		if current.Revision == 0 {
+			return out, fmt.Errorf("invalid policy lifecycle transition")
+		}
+		identities = append(identities, current.Policy.OwnerID, current.Policy.ApproverID)
+	}
+	if e = lockOrganizationIdentities(ctx, tx, identities...); e != nil {
+		return out, e
+	}
+	if e = checkActor(ctx, tx, tenant, actor); e != nil {
+		return out, e
 	}
 	now := time.Now().UTC()
 	var urgency, operations int64
@@ -171,12 +222,8 @@ func (s *Store) SavePatchOrganizationPolicy(ctx context.Context, tenant, actor u
 		if urgency == 0 || operations == 0 || urgency != current.UrgencyRevision || operations != current.OperationsRevision {
 			return out, fmt.Errorf("saved urgency/operational controls changed or are missing; save and review a fresh draft")
 		}
-		var controls struct {
-			Urgency    json.RawMessage `json:"urgency"`
-			Operations json.RawMessage `json:"operations"`
-		}
-		if json.Unmarshal(current.BoundControls, &controls) != nil || len(controls.Urgency) == 0 || string(controls.Urgency) == "null" || len(controls.Operations) == 0 || string(controls.Operations) == "null" {
-			return out, fmt.Errorf("save a fresh draft containing the exact controls snapshot before review")
+		if e = checkOrganizationControlsSnapshot(ctx, tx, tenant, current.BoundControls); e != nil {
+			return out, e
 		}
 		if action == "submit" {
 			out.Status = "review"
@@ -199,6 +246,9 @@ func (s *Store) SavePatchOrganizationPolicy(ctx context.Context, tenant, actor u
 	out.Revision = expected + 1
 	out.ChangedBy = actor
 	out.UpdatedAt = now
+	if e = checkActor(ctx, tx, tenant, actor); e != nil {
+		return out, e
+	}
 	raw, e := json.Marshal(out.Policy)
 	if e != nil {
 		return out, e

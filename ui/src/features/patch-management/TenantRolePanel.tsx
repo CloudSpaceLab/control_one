@@ -21,7 +21,7 @@ function TenantRoleWorkspace({tenantId}:{tenantId:string}):JSX.Element{
   <h2 className="text-lg font-semibold">Tenant access & action permissions</h2>
   <p>Use existing accounts. Expiring tenant assignments are separate from global roles. Revoking a tenant assignment does not remove access inherited from a global role.</p>
   {error&&<p role="alert">{error}</p>}{message&&<p role="status">{message}</p>}
-  <Button disabled={busy} onClick={()=>void reload()}>Refresh tenant access evidence</Button>
+  <Button variant="outline" size="sm" disabled={busy} onClick={()=>void reload()}>Refresh tenant access evidence</Button>
   {!data?<p>Current access evidence unavailable.</p>:<>
    <p>Access revision {data.controls.revision}. {data.scope}</p>
    <h3>My tenant action permissions at last refresh</h3><ul>{Object.entries(labels).map(([key,label])=><li key={key}>{label}: {data.permissions[key]?'Allowed by current role':'Not allowed by current role'}</li>)}</ul>

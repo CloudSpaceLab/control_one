@@ -39,6 +39,9 @@ func checkPatchOrganizationTx(ctx context.Context, tx *sql.Tx, tenant uuid.UUID,
 	if expected != nil && *expected != record.Revision {
 		return 0, fmt.Errorf("organizational authorization changed; create a fresh reviewed request")
 	}
+	if e = lockOrganizationIdentities(ctx, tx, record.Policy.OwnerID, record.Policy.ApproverID); e != nil {
+		return 0, e
+	}
 	// Stored LDAP grants can outlive directory membership. Until the execution
 	// boundary can establish fresh directory authority, never use those grants
 	// as evidence for an unattended organizational policy decision.
@@ -68,6 +71,9 @@ func checkPatchOrganizationTx(ctx context.Context, tx *sql.Tx, tenant uuid.UUID,
 	if urgency == 0 || operations == 0 || urgency != record.UrgencyRevision || operations != record.OperationsRevision {
 		return 0, fmt.Errorf("organizational approval no longer matches saved controls")
 	}
+	if e = checkOrganizationControlsSnapshot(ctx, tx, tenant, record.BoundControls); e != nil {
+		return 0, e
+	}
 	return record.Revision, nil
 }
 
@@ -89,14 +95,19 @@ func checkPatchOrganizationScopeTx(ctx context.Context, tx *sql.Tx, tenant, node
 		return fmt.Errorf("organizational enforcement requires an exact online APT plan and start-time authorization; this path is unavailable")
 	}
 	var raw []byte
-	if e := tx.QueryRowContext(ctx, `SELECT document FROM patch_review_operations WHERE tenant_id=$1`, tenant).Scan(&raw); e != nil {
+	if e := tx.QueryRowContext(ctx, `SELECT bound_controls FROM patch_organization_policy WHERE tenant_id=$1 AND revision=$2`, tenant, revision).Scan(&raw); e != nil {
 		return e
 	}
-	var operations patchgovernance.Operations
-	if e := json.Unmarshal(raw, &operations); e != nil {
+	if e := checkOrganizationControlsSnapshot(ctx, tx, tenant, raw); e != nil {
 		return e
 	}
-	scope := operations.Automation
+	var snapshot struct {
+		Operations *patchgovernance.Operations `json:"operations"`
+	}
+	if e := json.Unmarshal(raw, &snapshot); e != nil || snapshot.Operations == nil {
+		return fmt.Errorf("reviewed operations snapshot unavailable")
+	}
+	scope := snapshot.Operations.Automation
 	if !slices.Contains(scope.NodeIDs, node.String()) || scope.Transport != mode || len(requested.Packages) == 0 {
 		return fmt.Errorf("patch target, transport or explicit package scope is outside approved organizational controls")
 	}
@@ -109,8 +120,11 @@ func checkPatchOrganizationScopeTx(ctx context.Context, tx *sql.Tx, tenant, node
 		return fmt.Errorf("maintenance window differs from approved organizational controls")
 	}
 	var plan patchsupport.OnlinePlan
-	if json.Unmarshal(requested.OnlinePlan, &plan) != nil {
-		return fmt.Errorf("invalid exact online plan")
+	allowlist := slices.Clone(requested.Packages)
+	slices.Sort(allowlist)
+	if json.Unmarshal(requested.OnlinePlan, &plan) != nil ||
+		plan.NodeID != node.String() || plan.Mode != mode || !slices.Equal(plan.Requested, allowlist) {
+		return fmt.Errorf("exact online plan differs from the approved target, transport or package selection")
 	}
 	for _, pkg := range plan.Resolved {
 		if slices.Contains(scope.Exclusions, pkg.Name) {

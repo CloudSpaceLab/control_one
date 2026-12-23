@@ -16,11 +16,21 @@ import (
 // search. This tests the provider's behavior when that final search is denied.
 func TestLDAPGroupSearchFailureRejectsAuthentication(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		groupCode   int64
-		rebindCode  int64
-		wantMessage string
-	}{{"group denied", 50, 0, "ldap group search"}, {"service rebind denied", 0, 49, "ldap service rebind"}, {"successful empty groups use configured default", 0, 0, ""}} {
+		name            string
+		groupCode       int64
+		rebindCode      int64
+		wantMessage     string
+		referral        bool
+		eligibilityCode int64
+		eligibility     bool
+	}{
+		{name: "group denied", groupCode: 50, wantMessage: "ldap group search"},
+		{name: "service rebind denied", rebindCode: 49, wantMessage: "ldap service rebind"},
+		{name: "successful empty groups use viewer"},
+		{name: "incomplete groups do not grant fallback", referral: true, wantMessage: "incomplete group search"},
+		{name: "account fails positive eligibility predicate", eligibility: true, wantMessage: "account eligibility could not be verified"},
+		{name: "eligibility unreadable", eligibility: true, eligibilityCode: 50, wantMessage: "account eligibility could not be verified"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -41,6 +51,22 @@ func TestLDAPGroupSearchFailureRejectsAuthentication(t *testing.T) {
 						return
 					}
 					id := packet.Children[0].Value.(int64)
+					if step == 2 && tc.eligibility {
+						if packet.Children[1].Tag != 3 || packet.Children[1].Children[0].Value != "uid=reviewer,dc=example,dc=invalid" {
+							done <- fmt.Errorf("expected eligibility search against uniquely located entry")
+							return
+						}
+						msg := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "message")
+						msg.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, id, "id"))
+						result := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 5, nil, "search done")
+						result.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, tc.eligibilityCode, "result"))
+						result.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "matched"))
+						result.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "diagnostic"))
+						msg.AppendChild(result)
+						_, e = conn.Write(msg.Bytes())
+						done <- e
+						return
+					}
 					if step == 0 || step == 2 || step == 3 {
 						expected := "cn=service,dc=example,dc=invalid"
 						if step == 2 {
@@ -75,6 +101,17 @@ func TestLDAPGroupSearchFailureRejectsAuthentication(t *testing.T) {
 							return
 						}
 					}
+					if step == 4 && tc.referral {
+						message := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "message")
+						message.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, id, "id"))
+						reference := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 19, nil, "search reference")
+						reference.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "ldap://other.example.invalid", "reference"))
+						message.AppendChild(reference)
+						if _, e = conn.Write(message.Bytes()); e != nil {
+							done <- e
+							return
+						}
+					}
 					responseTag := ber.Tag(1)
 					if step == 1 || step == 4 {
 						responseTag = 5
@@ -104,8 +141,14 @@ func TestLDAPGroupSearchFailureRejectsAuthentication(t *testing.T) {
 				}
 				done <- nil
 			}()
-			provider, err := NewLDAPProvider(LDAPConfig{Enabled: true, URL: "ldap://" + listener.Addr().String(), BindDN: "cn=service,dc=example,dc=invalid", BindPassword: "fixture", UserBaseDN: "dc=example,dc=invalid", GroupBaseDN: "dc=example,dc=invalid", DefaultRole: "viewer"}, zap.NewNop())
+			cfg := LDAPConfig{Enabled: true, URL: "ldap://" + listener.Addr().String(), BindDN: "cn=service,dc=example,dc=invalid", BindPassword: "fixture", UserBaseDN: "dc=example,dc=invalid", GroupBaseDN: "dc=example,dc=invalid", DefaultRole: "viewer"}
+			provider, err := NewLDAPProvider(cfg, zap.NewNop())
 			require.NoError(t, err)
+			if tc.eligibility {
+				// The loopback protocol fixture has no TLS server and only
+				// exercises the eligibility response handling.
+				provider.cfg.EligibilityFilter = "(employeeType=active)"
+			}
 			user, err := provider.Authenticate(context.Background(), "reviewer@example.invalid", "fixture")
 			if tc.wantMessage != "" {
 				require.ErrorContains(t, err, tc.wantMessage)

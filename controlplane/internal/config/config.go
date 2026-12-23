@@ -140,23 +140,24 @@ type OfflineContentConfig struct {
 // LDAPConfig mirrors auth.LDAPConfig so viper can unmarshal directly. See
 // controlplane/internal/auth/ldap.go for field semantics.
 type LDAPConfig struct {
-	IdentityAttr string            `mapstructure:"identity_attr"`
-	DirectoryID  string            `mapstructure:"directory_id"`
-	Enabled      bool              `mapstructure:"enabled"`
-	URL          string            `mapstructure:"url"`
-	StartTLS     bool              `mapstructure:"start_tls"`
-	SkipVerify   bool              `mapstructure:"skip_verify"`
-	BindDN       string            `mapstructure:"bind_dn"`
-	BindPassword string            `mapstructure:"bind_password"`
-	UserBaseDN   string            `mapstructure:"user_base_dn"`
-	UserFilter   string            `mapstructure:"user_filter"`
-	GroupBaseDN  string            `mapstructure:"group_base_dn"`
-	GroupFilter  string            `mapstructure:"group_filter"`
-	GroupAttr    string            `mapstructure:"group_attr"`
-	EmailAttr    string            `mapstructure:"email_attr"`
-	NameAttr     string            `mapstructure:"name_attr"`
-	GroupRoleMap map[string]string `mapstructure:"group_role_map"`
-	DefaultRole  string            `mapstructure:"default_role"`
+	IdentityAttr      string            `mapstructure:"identity_attr"`
+	DirectoryID       string            `mapstructure:"directory_id"`
+	Enabled           bool              `mapstructure:"enabled"`
+	URL               string            `mapstructure:"url"`
+	StartTLS          bool              `mapstructure:"start_tls"`
+	SkipVerify        bool              `mapstructure:"skip_verify"`
+	BindDN            string            `mapstructure:"bind_dn"`
+	BindPassword      string            `mapstructure:"bind_password"`
+	UserBaseDN        string            `mapstructure:"user_base_dn"`
+	UserFilter        string            `mapstructure:"user_filter"`
+	EligibilityFilter string            `mapstructure:"eligibility_filter"`
+	GroupBaseDN       string            `mapstructure:"group_base_dn"`
+	GroupFilter       string            `mapstructure:"group_filter"`
+	GroupAttr         string            `mapstructure:"group_attr"`
+	EmailAttr         string            `mapstructure:"email_attr"`
+	NameAttr          string            `mapstructure:"name_attr"`
+	GroupRoleMap      map[string]string `mapstructure:"group_role_map"`
+	DefaultRole       string            `mapstructure:"default_role"`
 }
 
 // BastionConfig drives the optional SSH bastion proxy. When enabled the
